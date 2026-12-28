@@ -25,16 +25,22 @@
 */
 
 #include "CairoContext.h"
+#include "CairoDrawing.h"
+#include "CairoMemory.h"
 #include "CairoSurface.h"
 #include "cairo-module.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <vector>
 
 QoreCairoContext::QoreCairoContext(QoreCairoSurface* surface, ExceptionSink* xsink) : surface_ref(surface) {
     assert(surface);
     // NOTE: caller (QPP-generated code via HARD_QORE_VALUE_OBJ_DATA) already holds a reference
     // from getReferencedPrivateData(); we take ownership of that reference here
     cr = cairo_create(surface->getSurface());
+    cairo_matrix_init_identity(&source_matrix);
     checkStatus(xsink);
 }
 
@@ -47,6 +53,18 @@ QoreCairoContext::~QoreCairoContext() {
         surface_ref->deref();
         surface_ref = nullptr;
     }
+}
+
+template <typename F> void QoreCairoContext::draw(cairo_pattern_t* mask, F draw, ExceptionSink* xsink) {
+    {
+        cairo_surface_t* page = surface_ref->isPage() ? surface_ref->getSurface() : nullptr;
+        CairoDrawing drawing(cr, source_matrix, mask, page, xsink);
+        if (*xsink) {
+            return;
+        }
+        draw(drawing.getMask());
+    }
+    checkStatus(xsink);
 }
 
 // Path operations
@@ -116,33 +134,27 @@ void QoreCairoContext::newSubPath(ExceptionSink* xsink) {
 
 // Drawing
 void QoreCairoContext::stroke(ExceptionSink* xsink) {
-    cairo_stroke(cr);
-    checkStatus(xsink);
+    draw(nullptr, [&](cairo_pattern_t*) { cairo_stroke(cr); }, xsink);
 }
 
 void QoreCairoContext::strokePreserve(ExceptionSink* xsink) {
-    cairo_stroke_preserve(cr);
-    checkStatus(xsink);
+    draw(nullptr, [&](cairo_pattern_t*) { cairo_stroke_preserve(cr); }, xsink);
 }
 
 void QoreCairoContext::fill(ExceptionSink* xsink) {
-    cairo_fill(cr);
-    checkStatus(xsink);
+    draw(nullptr, [&](cairo_pattern_t*) { cairo_fill(cr); }, xsink);
 }
 
 void QoreCairoContext::fillPreserve(ExceptionSink* xsink) {
-    cairo_fill_preserve(cr);
-    checkStatus(xsink);
+    draw(nullptr, [&](cairo_pattern_t*) { cairo_fill_preserve(cr); }, xsink);
 }
 
 void QoreCairoContext::paint(ExceptionSink* xsink) {
-    cairo_paint(cr);
-    checkStatus(xsink);
+    draw(nullptr, [&](cairo_pattern_t*) { cairo_paint(cr); }, xsink);
 }
 
 void QoreCairoContext::paintWithAlpha(double alpha, ExceptionSink* xsink) {
-    cairo_paint_with_alpha(cr, alpha);
-    checkStatus(xsink);
+    draw(nullptr, [&](cairo_pattern_t*) { cairo_paint_with_alpha(cr, alpha); }, xsink);
 }
 
 void QoreCairoContext::clip(ExceptionSink* xsink) {
@@ -173,32 +185,44 @@ void QoreCairoContext::setSourceRgba(double r, double g, double b, double a, Exc
 
 void QoreCairoContext::setSourceSurface(QoreCairoSurface* surface, double x, double y, ExceptionSink* xsink) {
     cairo_set_source_surface(cr, surface->getSurface(), x, y);
+    cairo_get_matrix(cr, &source_matrix);
     checkStatus(xsink);
 }
 
 void QoreCairoContext::setSource(cairo_pattern_t* pattern, ExceptionSink* xsink) {
     cairo_set_source(cr, pattern);
+    cairo_get_matrix(cr, &source_matrix);
     checkStatus(xsink);
 }
 
 void QoreCairoContext::mask(cairo_pattern_t* pattern, ExceptionSink* xsink) {
-    cairo_mask(cr, pattern);
-    checkStatus(xsink);
+    draw(pattern, [&](cairo_pattern_t* p) { cairo_mask(cr, p); }, xsink);
 }
 
 void QoreCairoContext::maskSurface(QoreCairoSurface* surface, double x, double y, ExceptionSink* xsink) {
-    cairo_mask_surface(cr, surface->getSurface(), x, y);
-    checkStatus(xsink);
+    // the same as cairo_mask_surface()
+    cairo_pattern_t* pattern = cairo_pattern_create_for_surface(surface->getSurface());
+    ON_BLOCK_EXIT(cairo_pattern_destroy, pattern);
+    cairo_matrix_t matrix;
+    cairo_matrix_init_translate(&matrix, -x, -y);
+    cairo_pattern_set_matrix(pattern, &matrix);
+    mask(pattern, xsink);
 }
 
 // State
 void QoreCairoContext::save(ExceptionSink* xsink) {
     cairo_save(cr);
+    saved_source_matrices.push_back(source_matrix);
     checkStatus(xsink);
 }
 
 void QoreCairoContext::restore(ExceptionSink* xsink) {
     cairo_restore(cr);
+    // cairo reports a call without a saved state
+    if (!saved_source_matrices.empty()) {
+        source_matrix = saved_source_matrices.back();
+        saved_source_matrices.pop_back();
+    }
     checkStatus(xsink);
 }
 
@@ -321,12 +345,37 @@ void QoreCairoContext::setOperator(const std::string& op, ExceptionSink* xsink) 
 
 // Group operations
 void QoreCairoContext::pushGroup(ExceptionSink* xsink) {
+    // the group is an image if it is drawn to one: as large as the area that can be drawn to
+    cairo_surface_t* target = cairo_get_group_target(cr);
+    CairoReservation memory;
+    bool image = cairo_surface_get_type(target) == CAIRO_SURFACE_TYPE_IMAGE;
+    if (image) {
+        cairo_matrix_t matrix;
+        cairo_get_matrix(cr, &matrix);
+        cairo_identity_matrix(cr);
+        double x1, y1, x2, y2;
+        cairo_clip_extents(cr, &x1, &y1, &x2, &y2);
+        cairo_set_matrix(cr, &matrix);
+        double bytes = (ceil(x2) - floor(x1) + 1) * (ceil(y2) - floor(y1) + 1)
+            * std::max(cairo_pixel_size(cairo_image_surface_get_format(target)), 4);
+        if (memory.reserve(bytes, "the group", xsink)) {
+            return;
+        }
+    }
     cairo_push_group(cr);
+    saved_source_matrices.push_back(source_matrix);
     checkStatus(xsink);
+    if (image && !*xsink) {
+        memory.attach(cairo_get_group_target(cr), xsink);
+    }
 }
 
 void QoreCairoContext::popGroupToSource(ExceptionSink* xsink) {
     cairo_pop_group_to_source(cr);
+    if (!saved_source_matrices.empty()) {
+        saved_source_matrices.pop_back();
+    }
+    cairo_get_matrix(cr, &source_matrix);
     checkStatus(xsink);
 }
 
@@ -442,9 +491,59 @@ void QoreCairoContext::setFontSize(double size, ExceptionSink* xsink) {
     checkStatus(xsink);
 }
 
+double QoreCairoContext::getTextSize() const {
+    cairo_matrix_t font, matrix, scale;
+    cairo_get_font_matrix(cr, &font);
+    cairo_get_matrix(cr, &matrix);
+    cairo_matrix_multiply(&scale, &font, &matrix);
+    return std::max(hypot(scale.xx, scale.yx), hypot(scale.xy, scale.yy));
+}
+
 void QoreCairoContext::showText(const std::string& text, ExceptionSink* xsink) {
-    cairo_show_text(cr, text.c_str());
-    checkStatus(xsink);
+    double size = getTextSize();
+    cairo_surface_t* target = cairo_get_group_target(cr);
+    cairo_surface_type_t type = cairo_surface_get_type(target);
+    bool page = type != CAIRO_SURFACE_TYPE_IMAGE && type != CAIRO_SURFACE_TYPE_RECORDING;
+    // on a page, the characters are written as a font; cairo makes images of them, too, which matters if there is a
+    // memory limit
+    if (!(size > CairoMaxGlyphSize) || (page && !cairo_get_memory_limit())) {
+        if (type != CAIRO_SURFACE_TYPE_IMAGE) {
+            CairoSurfaceInfo* info = CairoSurfaceInfo::get(target, xsink);
+            if (!info) {
+                return;
+            }
+            info->addText(size);
+            if (page) {
+                cairo_limit_fallback(target, *info);
+            }
+        }
+        draw(nullptr, [&](cairo_pattern_t*) { cairo_show_text(cr, text.c_str()); }, xsink);
+        return;
+    }
+    draw(nullptr, [&](cairo_pattern_t*) { fillText(text); }, xsink);
+}
+
+void QoreCairoContext::fillText(const std::string& text) {
+    // the same as cairo_show_text(), with the characters as a path: the current path is kept, and the current point is
+    // the end of the text
+    cairo_path_t* path = cairo_copy_path(cr);
+    double x = 0, y = 0;
+    if (cairo_has_current_point(cr)) {
+        cairo_get_current_point(cr, &x, &y);
+    }
+    cairo_fill_rule_t rule = cairo_get_fill_rule(cr);
+    cairo_new_path(cr);
+    cairo_move_to(cr, x, y);
+    cairo_text_path(cr, text.c_str());
+    cairo_get_current_point(cr, &x, &y);
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+    cairo_fill(cr);
+    cairo_set_fill_rule(cr, rule);
+    if (path->status == CAIRO_STATUS_SUCCESS) {
+        cairo_append_path(cr, path);
+    }
+    cairo_path_destroy(path);
+    cairo_move_to(cr, x, y);
 }
 
 void QoreCairoContext::textPath(const std::string& text, ExceptionSink* xsink) {
@@ -523,6 +622,9 @@ QoreHashNode* QoreCairoContext::pathExtents(ExceptionSink* xsink) {
 // Page
 void QoreCairoContext::showPage(ExceptionSink* xsink) {
     cairo_show_page(cr);
+    if (surface_ref->isPage()) {
+        CairoSurfaceInfo::nextPage(surface_ref->getSurface());
+    }
     checkStatus(xsink);
 }
 
@@ -531,11 +633,20 @@ void QoreCairoContext::copyPage(ExceptionSink* xsink) {
     checkStatus(xsink);
 }
 
+int QoreCairoContext::change(ExceptionSink* xsink) {
+    cairo_surface_t* target = cairo_get_group_target(cr);
+    return cairo_surface_get_type(target) == CAIRO_SURFACE_TYPE_IMAGE ? CairoSurfaceInfo::change(target, xsink) : 0;
+}
+
 void QoreCairoContext::checkStatus(ExceptionSink* xsink) const {
     if (!cr) {
         return;
     }
     cairo_status_t status = cairo_status(cr);
+    // the surface has the better text if its output does not fit
+    if (status == CAIRO_STATUS_WRITE_ERROR && surface_ref->checkOutput(xsink)) {
+        return;
+    }
     if (status != CAIRO_STATUS_SUCCESS) {
         xsink->raiseException("CAIRO-ERROR", "context error: %s", cairo_status_to_string(status));
     }

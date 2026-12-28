@@ -192,6 +192,7 @@ private CairoSurface::constructor() {
     @param height surface height in points
 
     @throw CAIRO-ERROR if the surface cannot be created
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 static CairoSurface CairoSurface::createSvg(string path, float width, float height) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ReferenceHolder<QoreCairoSurface> holder(new QoreCairoSurface(path->c_str(), width, height, xsink), xsink);
@@ -208,6 +209,7 @@ static CairoSurface CairoSurface::createSvg(string path, float width, float heig
     @return a new CairoSurface; use getData() to get the SVG data after finish()
 
     @throw CAIRO-ERROR if the surface cannot be created
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 static CairoSurface CairoSurface::createSvgToData(float width, float height) [flags=NAMED_ARGS] {
     ReferenceHolder<QoreCairoSurface> holder(new QoreCairoSurface(width, height, true, xsink), xsink);
@@ -223,6 +225,7 @@ static CairoSurface CairoSurface::createSvgToData(float width, float height) [fl
     @param height surface height in points
 
     @throw CAIRO-ERROR if the surface cannot be created
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 static CairoSurface CairoSurface::createPs(string path, float width, float height) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ReferenceHolder<QoreCairoSurface> holder(new QoreCairoSurface(path->c_str(), width, height, true, xsink),
@@ -240,6 +243,7 @@ static CairoSurface CairoSurface::createPs(string path, float width, float heigh
     @return a new CairoSurface; use getData() to get the PS data after finish()
 
     @throw CAIRO-ERROR if the surface cannot be created
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 static CairoSurface CairoSurface::createPsToData(float width, float height) [flags=NAMED_ARGS] {
     ReferenceHolder<QoreCairoSurface> holder(new QoreCairoSurface(width, height, xsink), xsink);
@@ -255,6 +259,8 @@ static CairoSurface CairoSurface::createPsToData(float width, float height) [fla
     @param format pixel format: "ARGB32" (default), "RGB24", "A8", "A1"
 
     @throw CAIRO-ERROR if the surface cannot be created
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
+    @throw SANDBOX-MEMORY-LIMIT the memory limit of the sandbox that governs the calling code does not allow it
 */
 static CairoSurface CairoSurface::createImage(int width, int height, *string format = "ARGB32") [flags=NAMED_ARGS] {
     cairo_format_t fmt = CAIRO_FORMAT_ARGB32;
@@ -285,6 +291,8 @@ static CairoSurface CairoSurface::createImage(int width, int height, *string for
 /** @param path PNG file path
 
     @throw CAIRO-ERROR if the PNG cannot be loaded
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
+    @throw SANDBOX-MEMORY-LIMIT the memory limit of the sandbox that governs the calling code does not allow it
 */
 static CairoSurface CairoSurface::createImageFromPng(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ReferenceHolder<QoreCairoSurface> holder(new QoreCairoSurface(path->c_str(), xsink), xsink);
@@ -298,6 +306,8 @@ static CairoSurface CairoSurface::createImageFromPng(string path) [dom=FILESYSTE
 /** @param data PNG binary data
 
     @throw CAIRO-ERROR if the PNG data cannot be loaded
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
+    @throw SANDBOX-MEMORY-LIMIT the memory limit of the sandbox that governs the calling code does not allow it
 */
 static CairoSurface CairoSurface::createImageFromPngData(binary data) [flags=NAMED_ARGS] {
     if (!data || data->size() == 0) {
@@ -354,6 +364,8 @@ nothing CairoSurface::flush() {
     @param path output PNG file path
 
     @throw CAIRO-ERROR if the surface cannot be written as PNG
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
+    @throw SANDBOX-MEMORY-LIMIT the memory limit of the sandbox that governs the calling code does not allow it
 */
 nothing CairoSurface::writeToPng(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     surface->writeToPng(path->c_str(), xsink);
@@ -364,6 +376,8 @@ nothing CairoSurface::writeToPng(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] 
     @return binary PNG data
 
     @throw CAIRO-ERROR if the surface cannot be written as PNG
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
+    @throw SANDBOX-MEMORY-LIMIT the memory limit of the sandbox that governs the calling code does not allow it
 */
 binary CairoSurface::writeToPngData() {
     return surface->writeToPngData(xsink);
@@ -376,6 +390,7 @@ binary CairoSurface::writeToPngData() {
     @return binary data (SVG XML, PostScript, or PDF)
 
     @throw CAIRO-ERROR if not a stream-based surface
+    @throw CAIRO-LIMIT-ERROR the data did not fit into the memory; see @ref cairolimitsguide
 */
 binary CairoSurface::getData() {
     return surface->getData(xsink);
@@ -418,6 +433,7 @@ nothing CairoSurface::setEps(bool eps) [flags=NAMED_ARGS] {
     @param height new page height in points
 
     @throw CAIRO-ERROR if not a PostScript surface
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 nothing CairoSurface::setPsSize(float width, float height) [flags=NAMED_ARGS] {
     surface->setPsSize(width, height, xsink);
@@ -429,6 +445,7 @@ nothing CairoSurface::setPsSize(float width, float height) [flags=NAMED_ARGS] {
     @param height surface height in points
 
     @throw CAIRO-ERROR if PDF support is not available or the surface cannot be created
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 static CairoSurface CairoSurface::createPdf(string path, float width, float height) [dom=FILESYSTEM;flags=NAMED_ARGS] {
 #ifdef HAVE_CAIRO_PDF
@@ -451,6 +468,7 @@ static CairoSurface CairoSurface::createPdf(string path, float width, float heig
     @return a new CairoSurface; use getData() to get the PDF data after finish()
 
     @throw CAIRO-ERROR if PDF support is not available or the surface cannot be created
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 static CairoSurface CairoSurface::createPdfToData(float width, float height) [flags=NAMED_ARGS] {
 #ifdef HAVE_CAIRO_PDF
@@ -471,6 +489,7 @@ static CairoSurface CairoSurface::createPdfToData(float width, float height) [fl
     @param height new page height in points
 
     @throw CAIRO-ERROR if not a PDF surface or PDF support is not available
+    @throw CAIRO-LIMIT-ERROR the size is too large; see @ref cairolimitsguide
 */
 nothing CairoSurface::setPdfSize(float width, float height) [flags=NAMED_ARGS] {
 #ifdef HAVE_CAIRO_PDF

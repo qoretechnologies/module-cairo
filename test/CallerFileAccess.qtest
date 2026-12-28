@@ -33,6 +33,7 @@
 %requires FsUtil
 %requires DataProvider
 %requires FileLocationHandler
+%requires reflection
 %requires cairo
 %requires CairoDataProvider
 
@@ -158,6 +159,7 @@ string sub lent_request(AbstractDataProvider dp, hash<auto> req) {
             "<rect x=\"2\" y=\"2\" width=\"4\" height=\"4\"/></svg>");
         resetSvg();
 
+        addTestCase("methods of the classes", \testMethods());
         foreach string mode in (keys Modes) {
             string m = mode;
             addTestCase("restricted callers, " + m, sub () { testRestricted(m); });
@@ -173,6 +175,48 @@ string sub lent_request(AbstractDataProvider dp, hash<auto> req) {
     destructor() {
         if (dir) {
             remove_tree(dir);
+        }
+    }
+
+    #! each method that touches a file is refused for a Program without file rights, also on an object given to it
+    private testMethods() {
+        string none = dir + "/method-out";
+        CairoSurface host = CairoSurface::createImage(4, 4);
+        hash<string, list<auto>> calls = {
+            "CairoSurface::createSvg, 3": (none, 4.0, 4.0),
+            "CairoSurface::createPs, 3": (none, 4.0, 4.0),
+            "CairoSurface::createPdf, 3": (none, 4.0, 4.0),
+            "CairoSurface::createImageFromPng, 1": (image,),
+            "CairoSurface::writeToPng, 1": (none,),
+            "CairoSvgReader::constructor, 1": (svg,),
+        };
+        hash<string, bool> found;
+        foreach string cls in (("CairoSurface", "CairoContext", "CairoPattern", "CairoSvgReader")) {
+            foreach AbstractMethod m in (Class::forName("Qore::Cairo::" + cls).getMethods()) {
+                foreach AbstractMethodVariant v in (m.getVariants()) {
+                    if (v.getDomain() & DOM_FILESYSTEM) {
+                        found{sprintf("%s::%s, %d", cls, m.getName(), v.numParams())} = True;
+                    }
+                }
+            }
+        }
+        assertEq(sort(keys found), sort(keys calls));
+
+        Program p(PO_NEW_STYLE | PO_NO_FILESYSTEM);
+        p.parse("%modern
+%requires cairo
+auto sub call(string cls, string method, *object host, *softlist<auto> args) {
+    if (method == 'constructor') {
+        return create_object_args(cls, args);
+    }
+    return host ? call_object_method_args(host, method, args) : call_static_method_args(cls, method, args);
+}", "restricted");
+        foreach hash<auto> i in (calls.pairIterator()) {
+            (string cls, string method) = i.key.split(",")[0].split("::");
+            assertThrows("INVALID-FUNCTION-ACCESS", "FILESYSTEM", sub () {
+                p.callFunction("call", cls, method, method == "writeToPng" ? host : NOTHING, i.value);
+            }, NOTHING, i.key);
+            assertFalse(is_file(none), i.key);
         }
     }
 

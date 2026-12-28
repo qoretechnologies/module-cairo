@@ -28,6 +28,8 @@
 
 #include <qore/Qore.h>
 
+#include "CairoMemory.h"
+
 #include <cairo.h>
 #include <cairo-svg.h>
 #include <cairo-ps.h>
@@ -36,7 +38,6 @@
 #endif
 
 #include <string>
-#include <vector>
 
 //! Surface types
 enum CairoSurfaceType {
@@ -49,6 +50,8 @@ enum CairoSurfaceType {
     CST_PDF,
     CST_PDF_STREAM,
 };
+
+class PngSource;
 
 class QoreCairoSurface : public AbstractPrivateData {
 public:
@@ -65,7 +68,7 @@ public:
     QoreCairoSurface(double width, double height, ExceptionSink* xsink);
 
     //! Create image surface
-    QoreCairoSurface(int width, int height, cairo_format_t format, ExceptionSink* xsink);
+    QoreCairoSurface(int64 width, int64 height, cairo_format_t format, ExceptionSink* xsink);
 
     //! Create image surface from PNG file
     QoreCairoSurface(const std::string& path, ExceptionSink* xsink);
@@ -111,34 +114,36 @@ public:
 
     static bool isPdfAvailable();
 
+    //! Raises an exception if the output did not fit into the memory; returns -1 in this case, otherwise 0
+    int checkOutput(ExceptionSink* xsink) const { return output ? output->check(xsink) : 0; }
+
     cairo_surface_t* getSurface() const { return surface; }
     CairoSurfaceType getType() const { return type; }
+
+    //! Returns true if this is a PDF, PostScript or SVG surface
+    bool isPage() const { return type != CST_IMAGE && type != CST_RECORDING; }
 
 private:
     cairo_surface_t* surface = nullptr;
     CairoSurfaceType type;
-    std::vector<unsigned char> stream_data;
+    //! The data of a surface that writes to memory; it belongs to the cairo surface
+    CairoOutput* output = nullptr;
     double surface_width = 0;
     double surface_height = 0;
 
-    static cairo_status_t writeCallback(void* closure, const unsigned char* data, unsigned int length);
     void checkStatus(ExceptionSink* xsink) const;
 
-    //! PNG read callback data
-    struct PngReadData {
-        const unsigned char* data;
-        size_t size;
-        size_t offset;
-    };
+    //! Finishes the creation of an SVG, PostScript or PDF surface
+    void initVector(cairo_surface_t* new_surface, CairoOutput* new_output, ExceptionSink* xsink);
 
-    static cairo_status_t pngReadCallback(void* closure, unsigned char* data, unsigned int length);
+    //! Sets the resolution of the parts of a page that are written as images, for the current size
+    void limitPage(ExceptionSink* xsink);
 
-    //! PNG write callback data
-    struct PngWriteData {
-        std::vector<unsigned char> data;
-    };
+    //! Loads a PNG image
+    void loadPng(PngSource& source, const char* desc, ExceptionSink* xsink);
 
-    static cairo_status_t pngWriteCallback(void* closure, const unsigned char* data, unsigned int length);
+    //! Checks the size of a recording surface before it is drawn to an image, and counts the memory for it
+    int reserveImage(CairoReservation& memory, ExceptionSink* xsink) const;
 };
 
 #endif

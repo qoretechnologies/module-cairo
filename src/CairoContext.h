@@ -30,6 +30,7 @@
 #include <cairo.h>
 
 #include <string>
+#include <vector>
 
 class QoreCairoSurface;
 
@@ -113,11 +114,36 @@ public:
 
     cairo_t* getContext() const { return cr; }
 
+    //! Must be called before something else draws to the context
+    /** @return 0 = OK, -1 = an exception was raised
+    */
+    int change(ExceptionSink* xsink);
+
+    //! Raises an exception if there is an error in the context
+    void check(ExceptionSink* xsink) const { checkStatus(xsink); }
+
 private:
     cairo_t* cr = nullptr;
     QoreCairoSurface* surface_ref;
+    //! The matrix of the context when its source was set, which belongs to the pattern; and those of the saved states
+    cairo_matrix_t source_matrix;
+    std::vector<cairo_matrix_t> saved_source_matrices;
+
+    //! Draws with the source of the context
+    /** @param mask the pattern that the source is drawn through, if any
+        @param draw the calls; gets the mask to use
+        @param xsink for exceptions
+    */
+    template <typename F> void draw(cairo_pattern_t* mask, F draw, ExceptionSink* xsink);
 
     void checkStatus(ExceptionSink* xsink) const;
+
+    //! Returns the size of the font in units of the target
+    double getTextSize() const;
+
+    //! Draws text as shapes
+    void fillText(const std::string& text);
+
     static cairo_matrix_t hashToMatrix(const QoreHashNode* h, ExceptionSink* xsink);
 };
 

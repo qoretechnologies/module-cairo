@@ -1,0 +1,82 @@
+/* Copyright (C) 2026 Qore Technologies, s.r.o. */
+
+/** @page cairolimitsguide Limits
+
+    @tableofcontents
+
+    @section cairolimitsoverview Overview
+
+    The module checks what a request needs before the memory for it is allocated.  A request that is too large is
+    refused with \c CAIRO-LIMIT-ERROR, and nothing is drawn.  These limits hold for all code:
+
+    |!What|!Limit
+    |Each side of an image|32,767 pixels
+    |An image, also one that is made from a recording surface or a PNG file|268,435,456 pixels
+    |Each side of a page or an SVG surface|1,000,000 points
+
+    @section cairolimitssandbox Sandboxes
+
+    If a sandbox with a memory limit governs the calling code (\c SandboxManager::setMemoryLimit()), the memory for
+    images, groups and output data counts for this limit, although %Qore does not allocate it, and a
+    request that does not fit is refused with \c SANDBOX-MEMORY-LIMIT.  An image counts as long as anything uses it,
+    for example a context that it is the source of, or a recording surface that it was drawn to.  If it was drawn to a
+    page, it counts until the page is written.  If such an image is changed, Cairo keeps a copy of what it was, which
+    counts, too.
+
+    - An image needs 4 bytes for a pixel; 1 byte in the formats \c A8 and \c A1, and 16 bytes if it is loaded from a
+      PNG file with 16 bits for a color.
+    - A group (@ref Qore::Cairo::CairoContext::pushGroup() "CairoContext::pushGroup()") needs as much as the area that
+      can be drawn to when it starts; a clip makes it smaller.
+    - A recording surface that is drawn to an image can need another image as large as the area that is drawn to, and
+      one more for each recording surface in it.  They count while it is drawn.
+    - Output data that does not fit is refused with \c CAIRO-LIMIT-ERROR.
+
+    Paths, the commands in recording surfaces and saved states do not count.  A drawing call with a clip and an operator
+    that also changes what is outside the shape, such as \c in, can need more images of the size of the target for a
+    moment, which do not count.  Data that is returned to the caller is a copy; it does not count, either.
+
+    @section cairolimitsrepeated Recording Surfaces and Pages as a Pattern
+
+    A recording surface that is repeated by a pattern with another extend than \c none is drawn to an image first, with
+    the size that it has on the target, and this image is repeated.  The limits for images hold for it.  In another
+    recording surface, it stays an image: if this surface is drawn larger later, it does not get more pixels.  A page
+    repeats the recording surface itself.
+
+    A page that is the source for something else is drawn to an image with one pixel for each point.
+
+    @section cairolimitspages Pages
+
+    PostScript, PDF and SVG do not have all drawing operations of Cairo.  A part of a page that needs another one is
+    written as an image with 300 pixels per inch.  On a page larger than A3, such an image has fewer pixels per inch,
+    so that it has up to 18 million pixels.  If a sandbox with a memory limit governs the code that creates the
+    surface, sets its size or draws a recording surface to it, these images need at most a quarter of this limit; each
+    recording surface in another one, and a large one that is repeated, needs a part of it.  The rest of the page is not
+    affected.
+
+    @section cairolimitstext Text
+
+    Text of more than 64 pixels is drawn to images and recording surfaces as a path, because Cairo otherwise keeps an
+    image of each character.  The outlines are the same, only the edges can differ slightly.  The images of characters
+    in smaller text do not count: Cairo keeps them for the whole process.  The size at the time of the call decides,
+    with the matrix of the context.
+
+    If a sandbox with a memory limit governs the calling code, there are no images of larger characters at all:
+    - On a page, text of more than 64 points is a path, too; it cannot be selected or searched there.
+    - A recording surface or a page with text is refused with \c CAIRO-LIMIT-ERROR if it is drawn so much larger that
+      this text would have more than 64 pixels on an image, or 64 points on a page.  Draw such text with
+      @ref Qore::Cairo::CairoContext::textPath() "CairoContext::textPath()" and
+      @ref Qore::Cairo::CairoContext::fill() "CairoContext::fill()", or with its final size.
+    - The images for parts of a page (see @ref cairolimitspages) have so few pixels per inch that the text on the page
+      has up to 64 pixels.
+
+    @section cairolimitspng PNG Images
+
+    Only the parts of a PNG file that belong to the image itself are read; texts, color profiles and the like are not.
+    Files must be regular files.
+
+    @section cairolimitssvg SVG Documents
+
+    The memory that librsvg needs for a document depends on what is in it, and is not limited.  SVG documents can
+    therefore not be read, drawn or measured with @ref Qore::Cairo::CairoSvgReader "CairoSvgReader" if a sandbox governs
+    the calling code; this is refused with \c CAIRO-LIMIT-ERROR.
+*/
