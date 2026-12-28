@@ -1,0 +1,1602 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+
+/*
+    Limits of the cairo module for images, pages and SVG documents
+
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires cairo
+%requires CairoDataProvider
+%requires DataProvider
+
+%exec-class LimitsTest
+
+#! Tests that the memory for images and documents is limited, and counts for the memory limit of a sandbox
+/** All inputs are small and made here.  Where a request would need much memory, the row checks that it is refused.
+*/
+class LimitsTest inherits QUnit::Test {
+    private {
+        const MiB = 1024 * 1024;
+        const Limit = "CAIRO-LIMIT-ERROR";
+        const Sandbox = "SANDBOX-MEMORY-LIMIT";
+
+        string dir;
+        bool svg = CairoSvgReader::isAvailable();
+        bool pdf = CairoSurface::isPdfAvailable();
+    }
+
+    constructor() : Test("limits", "1.0") {
+        TmpDir tmp("cairo-limits-");
+        dir = tmp.path;
+
+        addTestCase("image size", \testImageSize());
+        addTestCase("image memory", \testImageMemory());
+        addTestCase("png header", \testPngHeader());
+        addTestCase("png parts", \testPngParts());
+        addTestCase("png file", \testPngFile());
+        addTestCase("groups", \testGroups());
+        addTestCase("recordings", \testRecordings());
+        addTestCase("repeated recordings", \testRepeated());
+        addTestCase("pictures of repeated recordings", \testRepeatedPictures());
+        addTestCase("the source after a drawing", \testSourceKept());
+        addTestCase("recordings in recordings", \testNested());
+        addTestCase("images in recordings and pages", \testKeptImages());
+        addTestCase("pages as a source", \testPageSource());
+        addTestCase("recordings on pages", \testPageRecordings());
+        addTestCase("svg in a sandbox", \testSvg());
+        addTestCase("large text", \testLargeText());
+        addTestCase("text that is drawn larger", \testDrawnText());
+        addTestCase("page size", \testPageSize());
+        addTestCase("page parts as images", \testFallback());
+        addTestCase("output", \testOutput());
+        addTestCase("output after its object", \testOutputLifetime());
+        addTestCase("a system without memory", \testNoMemory());
+        addTestCase("reasons", \testReasons());
+        addTestCase("actions", \testActions());
+        set_return_value(main());
+    }
+
+    #! runs the code; returns "ok" or the error
+    private static string run(code c) {
+        try {
+            c();
+            return "ok";
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err;
+        }
+    }
+
+    #! runs the code; returns the text of its error, or "ok"
+    private static string reason(code c) {
+        try {
+            c();
+            return "ok";
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err + ": " + ex.desc;
+        }
+    }
+
+    #! runs the code with a memory limit; returns "ok" or the error
+    private static string limited(int bytes, code c, *SandboxManager manager) {
+        SandboxManager sm = manager ?? new SandboxManager();
+        sm.setMemoryLimit(bytes);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        string rv;
+        SandboxManager::callGoverned(auto sub () { rv = LimitsTest::run(c); }, p);
+        return rv;
+    }
+
+    #! returns the most memory that the process had, in bytes, or nothing if the system does not tell
+    private static *int getPeak(*bool reset) {
+        if (!is_file("/proc/self/status")) {
+            return;
+        }
+        # the peak becomes the current size, so that a row does not depend on those before it
+        if (reset) {
+            File f();
+            f.open2("/proc/self/clear_refs", O_WRONLY);
+            f.write("5");
+            f.close();
+        }
+        *string size = (File::readTextFile("/proc/self/status") =~ x/VmHWM:\s+(\d+)/)[0];
+        return size ? size.toInt() * 1024 : NOTHING;
+    }
+
+    #! checks that the code does not need more memory than given
+    private checkGrowth(int bytes, code c, string label) {
+        *int before = getPeak(True);
+        c();
+        *int after = getPeak();
+        if (exists before && exists after) {
+            assertLt(bytes, after - before, label);
+        }
+    }
+
+    private static CairoSurface image(int width, int height) {
+        CairoSurface rv = CairoSurface::createImage(width, height);
+        CairoContext ctx(rv);
+        ctx.setSourceRgb(1.0, 0.0, 0.0);
+        ctx.paint();
+        return rv;
+    }
+
+    private static binary part(string type, binary content = binary()) {
+        binary rv = binary();
+        rv += LimitsTest::number(content.size());
+        binary body = binary(type) + content;
+        rv += body;
+        rv += LimitsTest::number(LimitsTest::crc(body));
+        return rv;
+    }
+
+    private static binary number(int n) {
+        return parse_hex_string(sprintf("%08x", n & 0xffffffff));
+    }
+
+    private static int crc(binary b) {
+        int c = 0xffffffff;
+        for (int i = 0; i < b.size(); ++i) {
+            c = c ^ b[i];
+            for (int k = 0; k < 8; ++k) {
+                c = c & 1 ? 0xedb88320 ^ (c >> 1) : c >> 1;
+            }
+        }
+        return (c ^ 0xffffffff) & 0xffffffff;
+    }
+
+    #! returns a PNG image: gray, 8 or 16 bits
+    private static binary png(int width, int height, int depth = 8, binary extra = binary(), *binary pixels) {
+        return <89504e470d0a1a0a> + part("IHDR", number(width) + number(height)
+            + parse_hex_string(sprintf("%02x00000000", depth))) + extra + part("IDAT", compress(pixels ?? binary()))
+            + part("IEND");
+    }
+
+    private testImageSize() {
+        foreach list<auto> i in (((0, 1, "CAIRO-ERROR"), (1, 0, "CAIRO-ERROR"), (-1, 1, "CAIRO-ERROR"),
+            (32768, 1, Limit), (1, 32768, Limit), (20000, 20000, Limit), (4294967297, 1, Limit), (1, 4294967297, Limit),
+            (-4294967295, 1, "CAIRO-ERROR"), (32767, 1, "ok"), (1, 32767, "ok"))) {
+            foreach string format in ("ARGB32", "A1") {
+                assertEq(i[2], run(sub () { CairoSurface::createImage(i[0], i[1], format); }),
+                    sprintf("%y %y", i, format));
+            }
+        }
+        CairoSurface s = CairoSurface::createImage(3, 5);
+        assertEq((3, 5), (s.getWidth(), s.getHeight()));
+    }
+
+    #! returns a manager for code that can write files to the test directory
+    private SandboxManager files() {
+        SandboxManager rv();
+        rv.addFilesystemAllowedPath(dir, QSEC_READ | QSEC_WRITE | QSEC_CREATE);
+        return rv;
+    }
+
+    private testImageMemory() {
+        # 1000 x 1000 pixels need 4 MB
+        code<CairoSurface()> make = CairoSurface sub () { return CairoSurface::createImage(1000, 1000); };
+        assertEq("ok", limited(6 * MiB, sub () { make(); }));
+        assertEq(Sandbox, limited(3 * MiB, sub () { make(); }));
+        # one with a bit for each pixel counts as one with a byte, and is copied for a PNG file
+        foreach string format in ("A8", "A1") {
+            assertEq("ok", limited(1100000, sub () { CairoSurface::createImage(1000, 1000, format); }), format);
+            assertEq(Sandbox, limited(900000, sub () { CairoSurface::createImage(1000, 1000, format); }), format);
+        }
+        foreach list<auto> i in (((1500000, Sandbox), (2500000, "ok"))) {
+            assertEq(i[1], limited(i[0], sub () {
+                CairoSurface::createImage(1000, 1000, "A1").writeToPngData();
+            }));
+            assertEq(i[1], limited(i[0], sub () {
+                CairoSurface::createImage(1000, 1000, "A1").writeToPng(dir + "/a1.png");
+            }, files()));
+        }
+        assertEq("ok", limited(1500000, sub () { CairoSurface::createImage(1000, 1000, "A8").writeToPngData(); }));
+        # images count as long as they are there
+        assertEq("ok", limited(6 * MiB, sub () {
+            for (int i = 0; i < 5; ++i) {
+                CairoSurface s = make();
+                remove s;
+            }
+        }));
+        assertEq(Sandbox, limited(6 * MiB, sub () {
+            CairoSurface a = make();
+            CairoSurface b = make();
+            assertEq(1000, a.getWidth() + b.getWidth() - 1000);
+        }));
+        # and as long as anything draws with them
+        assertEq(Sandbox, limited(6 * MiB, sub () {
+            CairoSurface target = CairoSurface::createImage(4, 4);
+            CairoContext ctx(target);
+            {
+                CairoSurface source = make();
+                ctx.setSourceSurface(source, 0.0, 0.0);
+            }
+            make();
+        }));
+        assertEq("ok", limited(6 * MiB, sub () {
+            CairoSurface target = CairoSurface::createImage(4, 4);
+            CairoContext ctx(target);
+            {
+                CairoSurface source = make();
+                ctx.setSourceSurface(source, 0.0, 0.0);
+            }
+            ctx.setSourceRgb(0.0, 0.0, 0.0);
+            make();
+        }));
+    }
+
+    private testPngHeader() {
+        # one row of 3 gray pixels
+        CairoSurface s = CairoSurface::createImageFromPngData(png(3, 1, 8, NOTHING, <00102030>));
+        assertEq((3, 1), (s.getWidth(), s.getHeight()));
+        # the size in the header decides, before anything is decoded
+        assertEq(Limit, run(sub () { CairoSurface::createImageFromPngData(png(30000, 30000)); }));
+        assertEq(Limit, run(sub () { CairoSurface::createImageFromPngData(png(2147483647, 1)); }));
+        assertEq("CAIRO-ERROR", run(sub () { CairoSurface::createImageFromPngData(png(0, 1)); }));
+        binary large = png(1000, 1000, 8, NOTHING, binary(strmul("\1", 1001 * 1000)));
+        assertEq("ok", limited(12 * MiB, sub () { CairoSurface::createImageFromPngData(large); }));
+        assertEq(Sandbox, limited(3 * MiB, sub () { CairoSurface::createImageFromPngData(large); }));
+        # as long as the image is there
+        assertEq(Sandbox, limited(12 * MiB, sub () {
+            list<CairoSurface> all = ();
+            for (int i = 0; i < 4; ++i) {
+                all += CairoSurface::createImageFromPngData(large);
+            }
+            assertEq(4, all.size());
+        }));
+        # 16 bits for a color: 16 bytes for a pixel
+        binary deep = png(500, 500, 16, NOTHING, binary(strmul("\1", 1001 * 500)));
+        assertEq("ok", limited(12 * MiB, sub () { CairoSurface::createImageFromPngData(deep); }));
+        assertEq(Sandbox, limited(3 * MiB, sub () { CairoSurface::createImageFromPngData(deep); }));
+        # and so a group on such an image
+        code<string(int)> group = string sub (int limit) {
+            return LimitsTest::limited(limit, sub () {
+                CairoContext ctx(CairoSurface::createImageFromPngData(deep));
+                ctx.pushGroup();
+                ctx.popGroupToSource();
+            });
+        };
+        assertEq("ok", group(12 * MiB));
+        assertEq(Sandbox, group(6 * MiB));
+        # not a PNG image, and one that ends too early
+        binary ok = png(3, 1, 8, NOTHING, <00102030>);
+        foreach binary b in ((<00>, binary("GIF89a" + strmul(" ", 60)), ok.substr(0, 32), ok.substr(0, 33),
+            ok.substr(0, 45), ok.substr(0, ok.size() - 13))) {
+            assertEq("CAIRO-ERROR", run(sub () { CairoSurface::createImageFromPngData(b); }),
+                sprintf("%d bytes", b.size()));
+        }
+    }
+
+    private testPngParts() {
+        # texts are not decompressed, whatever they are; the image is the same
+        binary text = part("zTXt", binary("a") + <0000> + compress(binary(strmul("x", 7 * MiB))));
+        binary extra = binary();
+        for (int i = 0; i < 6; ++i) {
+            extra += text;
+        }
+        binary ok = CairoSurface::createImageFromPngData(png(3, 1, 8, NOTHING, <00102030>)).writeToPngData();
+        checkGrowth(8 * MiB, sub () {
+            assertEq(ok, CairoSurface::createImageFromPngData(png(3, 1, 8, extra, <00102030>)).writeToPngData());
+        }, "texts");
+        # a part of no use to the image can even be damaged
+        assertEq(ok, CairoSurface::createImageFromPngData(png(3, 1, 8, <00000001> + binary("tEXt") + <0000000000>,
+            <00102030>)).writeToPngData());
+        # its length must be right
+        assertEq("CAIRO-ERROR", run(sub () {
+            CairoSurface::createImageFromPngData(png(3, 1, 8, <7fffffff> + binary("tEXt"), <00102030>));
+        }));
+        # transparency belongs to the image: the pixel 0x20 is transparent, and without this part, it is not
+        binary clear = CairoSurface::createImageFromPngData(png(3, 1, 8, part("tRNS", <0020>), <00102030>))
+            .writeToPngData();
+        assertNeq(ok, clear);
+    }
+
+    private testPngFile() {
+        string path = dir + "/a.png";
+        code write = sub (data d) {
+            File f();
+            f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+            f.write(d);
+        };
+        binary ok = png(3, 1, 8, NOTHING, <00102030>);
+        write(ok);
+        assertEq(CairoSurface::createImageFromPngData(ok).writeToPngData(),
+            CairoSurface::createImageFromPng(path).writeToPngData());
+        write(png(30000, 30000));
+        assertEq(Limit, run(sub () { CairoSurface::createImageFromPng(path); }));
+        write("no image");
+        assertEq("CAIRO-ERROR", run(sub () { CairoSurface::createImageFromPng(path); }));
+        assertEq("CAIRO-ERROR", run(sub () { CairoSurface::createImageFromPng(dir + "/none.png"); }));
+        assertEq("CAIRO-ERROR", run(sub () { CairoSurface::createImageFromPng(dir); }));
+%ifdef HAVE_SYSTEM
+        # a FIFO is refused at once, also if nobody writes to it
+        string fifo = dir + "/fifo";
+        if (!system("mkfifo " + fifo)) {
+            assertEq("CAIRO-ERROR", run(sub () { CairoSurface::createImageFromPng(fifo); }));
+            unlink(fifo);
+        }
+%endif
+    }
+
+    private testGroups() {
+        code group = string sub (int limit, *code clip) {
+            return LimitsTest::limited(limit, sub () {
+                CairoSurface s = CairoSurface::createImage(1000, 1000);
+                CairoContext ctx(s);
+                ctx.scale(3.0, 3.0);
+                if (clip) {
+                    clip(ctx);
+                }
+                ctx.pushGroup();
+                ctx.paint();
+                ctx.popGroupToSource();
+                ctx.paint();
+                ctx.setSourceRgb(0.0, 0.0, 0.0);
+                ctx.pushGroup();
+                ctx.popGroupToSource();
+            });
+        };
+        # 4 MB for the image and 4 MB for each group
+        assertEq("ok", group(10 * MiB));
+        assertEq(Sandbox, group(6 * MiB));
+        # a group is as large as the area that can be drawn to
+        assertEq("ok", group(6 * MiB, sub (CairoContext ctx) {
+            ctx.rectangle(0.0, 0.0, 50.0, 50.0);
+            ctx.clip();
+        }));
+        # groups in a group; the matrix is the same after it
+        assertEq(Sandbox, limited(14 * MiB, sub () {
+            CairoSurface s = CairoSurface::createImage(1000, 1000);
+            CairoContext ctx(s);
+            for (int i = 0; i < 5; ++i) {
+                ctx.pushGroup();
+            }
+        }));
+        CairoSurface s = CairoSurface::createImage(10, 10);
+        CairoContext ctx(s);
+        ctx.scale(2.0, 2.0);
+        ctx.moveTo(1.0, 2.0);
+        ctx.pushGroup();
+        ctx.setSourceRgb(0.0, 1.0, 0.0);
+        ctx.rectangle(0.0, 0.0, 5.0, 5.0);
+        ctx.fill();
+        ctx.popGroupToSource();
+        ctx.paint();
+        CairoSurface s2 = CairoSurface::createImage(10, 10);
+        CairoContext ctx2(s2);
+        ctx2.setSourceRgb(0.0, 1.0, 0.0);
+        ctx2.paint();
+        assertEq(s2.writeToPngData(), s.writeToPngData());
+    }
+
+    private testRecordings() {
+        code<binary(float, float)> write = binary sub (float width, float height) {
+            CairoSurface s = CairoSurface::createRecording(0.0, 0.0, width, height);
+            CairoContext ctx(s);
+            ctx.paint();
+            return s.writeToPngData();
+        };
+        assertGt(0, write(10.0, 10.0).size());
+        assertEq(Limit, run(sub () { write(40000.0, 1.0); }));
+        assertEq(Limit, run(sub () { write(20000.0, 20000.0); }));
+        assertEq(Limit, run(sub () { write(1e300, 1.0); }));
+        assertEq("CAIRO-ERROR", run(sub () { write(@inf@, 1.0); }));
+        assertEq("CAIRO-ERROR", run(sub () { write(@nan@, 1.0); }));
+        assertEq("ok", limited(8 * MiB, sub () { write(1000.0, 1000.0); }));
+        assertEq(Sandbox, limited(3 * MiB, sub () { write(1000.0, 1000.0); }));
+        assertEq(Limit, run(sub () {
+            CairoSurface s = CairoSurface::createRecording(0.0, 0.0, 40000.0, 1.0);
+            s.writeToPng(dir + "/large.png");
+        }));
+        assertFalse(is_file(dir + "/large.png"));
+    }
+
+    #! returns a recording with something in it
+    private static CairoSurface recording(float width, float height) {
+        CairoSurface rv = CairoSurface::createRecording(0.0, 0.0, width, height);
+        CairoContext ctx(rv);
+        ctx.setSourceRgb(1.0, 0.0, 0.0);
+        ctx.rectangle(0.0, 0.0, width / 2.0, height / 2.0);
+        ctx.fill();
+        ctx.setSourceRgba(0.0, 0.0, 1.0, 0.5);
+        ctx.rectangle(width / 4.0, height / 4.0, width / 2.0, height / 2.0);
+        ctx.fill();
+        return rv;
+    }
+
+    private testRepeated() {
+        # draws a recording of 2000 x 2000 pixels to a small image
+        hash<string, code> how = {
+            "paint": sub (CairoContext ctx, CairoPattern p) { ctx.setSource(p); ctx.paint(); },
+            "paint with alpha": sub (CairoContext ctx, CairoPattern p) { ctx.setSource(p); ctx.paintWithAlpha(0.5); },
+            "mask": sub (CairoContext ctx, CairoPattern p) { ctx.mask(p); },
+            "fill": sub (CairoContext ctx, CairoPattern p) {
+                ctx.setSource(p);
+                ctx.rectangle(1.0, 1.0, 90.0, 90.0);
+                ctx.fill();
+            },
+            "fill, and keep the path": sub (CairoContext ctx, CairoPattern p) {
+                ctx.setSource(p);
+                ctx.rectangle(1.0, 1.0, 90.0, 90.0);
+                ctx.fillPreserve();
+            },
+            "stroke": sub (CairoContext ctx, CairoPattern p) {
+                ctx.setSource(p);
+                ctx.moveTo(1.0, 1.0);
+                ctx.lineTo(90.0, 90.0);
+                ctx.stroke();
+            },
+            "stroke, and keep the path": sub (CairoContext ctx, CairoPattern p) {
+                ctx.setSource(p);
+                ctx.moveTo(1.0, 1.0);
+                ctx.lineTo(90.0, 90.0);
+                ctx.strokePreserve();
+            },
+            "text": sub (CairoContext ctx, CairoPattern p) {
+                ctx.setSource(p);
+                ctx.setFontSize(30.0);
+                ctx.moveTo(1.0, 50.0);
+                ctx.showText("a");
+            },
+            "large text": sub (CairoContext ctx, CairoPattern p) {
+                ctx.setSource(p);
+                ctx.setFontSize(90.0);
+                ctx.moveTo(1.0, 90.0);
+                ctx.showText("a");
+            },
+            "a scale of the context": sub (CairoContext ctx, CairoPattern p) {
+                p = CairoPattern::createForSurface(LimitsTest::recording(100.0, 100.0));
+                p.setExtend("repeat");
+                ctx.scale(20.0, 20.0);
+                ctx.setSource(p);
+                # only the scale when the source was set is of interest, and it belongs to the saved state
+                ctx.identityMatrix();
+                ctx.save();
+                ctx.setSourceRgb(0.0, 0.0, 0.0);
+                ctx.pushGroup();
+                ctx.popGroupToSource();
+                ctx.restore();
+                ctx.paint();
+            },
+            "a matrix of the pattern": sub (CairoContext ctx, CairoPattern p) {
+                p = CairoPattern::createForSurface(LimitsTest::recording(100.0, 100.0));
+                ctx.setSource(p);
+                # also after it became the source
+                p.setExtend("repeat");
+                p.setMatrix(<CairoMatrix>{"xx": 0.05, "yx": 0.0, "xy": 0.0, "yy": 0.05, "x0": 0.0, "y0": 0.0});
+                ctx.paint();
+            },
+            "a recording as the target": sub (CairoContext ctx, CairoPattern p) {
+                CairoSurface target = CairoSurface::createRecording(0.0, 0.0, 100.0, 100.0);
+                CairoContext target_ctx(target);
+                target_ctx.setSource(p);
+                target_ctx.paint();
+            },
+        };
+        foreach string extend in ("repeat", "reflect", "pad") {
+            foreach hash<auto> i in (how.pairIterator()) {
+                string label = extend + ", " + i.key;
+                SandboxManager sm();
+                CairoSurface target = CairoSurface::createImage(100, 100);
+                binary before = target.writeToPngData();
+                code draw = sub () {
+                    CairoPattern p = CairoPattern::createForSurface(LimitsTest::recording(2000.0, 2000.0));
+                    p.setExtend(extend);
+                    CairoContext ctx(target);
+                    i.value(ctx, p);
+                };
+                # 16 MB for the image, and as much while it is made
+                assertEq(Sandbox, limited(20 * MiB, draw, sm), label);
+                assertEq(0, sm.getMemoryUsage(), label);
+                assertEq(before, target.writeToPngData(), label);
+                assertEq("ok", limited(40 * MiB, draw, sm), label);
+                assertEq(0, sm.getMemoryUsage(), label);
+                if (i.key != "a recording as the target") {
+                    assertNeq(before, target.writeToPngData(), label);
+                }
+            }
+        }
+        # not repeated: only what the target needs
+        assertEq("ok", limited(MiB, sub () {
+            CairoContext ctx(image(100, 100));
+            ctx.setSourceSurface(recording(2000.0, 2000.0), 0.0, 0.0);
+            ctx.paint();
+        }));
+        # a recording without a size has no border
+        assertEq("ok", limited(MiB, sub () {
+            foreach string extend in ("repeat", "pad") {
+                CairoPattern p = CairoPattern::createForSurface(CairoSurface::createRecording());
+                p.setExtend(extend);
+                CairoContext ctx(image(100, 100));
+                # also if the target is larger than cairo's largest surface
+                foreach float scale in (0.001, 1e-8) {
+                    ctx.identityMatrix();
+                    ctx.scale(scale, scale);
+                    ctx.setSource(p);
+                    ctx.paint();
+                }
+            }
+        }));
+
+        # in a recording, the image stays as long as the recording
+        SandboxManager sm();
+        CairoSurface holder = CairoSurface::createRecording(0.0, 0.0, 100.0, 100.0);
+        assertEq("ok", limited(40 * MiB, sub () {
+            CairoPattern p = CairoPattern::createForSurface(recording(2000.0, 2000.0));
+            p.setExtend("repeat");
+            CairoContext ctx(holder);
+            ctx.setSource(p);
+            ctx.paint();
+        }, sm));
+        assertEq(16000000, sm.getMemoryUsage());
+        remove holder;
+        assertEq(0, sm.getMemoryUsage());
+
+        # the limits hold for all code, and the context can still be used
+        CairoSurface target = image(10, 10);
+        CairoContext ctx(target);
+        foreach list<auto> i in ((
+            (40000.0, 1.0, 1.0), (1.0, 40000.0, 1.0), (20000.0, 20000.0, 1.0), (10.0, 10.0, 0.0001),
+            (10.0, 10.0, 1e-300))) {
+            CairoPattern p = CairoPattern::createForSurface(CairoSurface::createRecording(0.0, 0.0, i[0], i[1]));
+            p.setExtend("repeat");
+            p.setMatrix(<CairoMatrix>{"xx": i[2], "yx": 0.0, "xy": 0.0, "yy": i[2], "x0": 0.0, "y0": 0.0});
+            ctx.setSource(p);
+            assertEq(Limit, run(sub () { ctx.paint(); }), sprintf("%y", i));
+            ctx.setSourceRgb(0.0, 0.0, 0.0);
+            assertEq(Limit, run(sub () { ctx.mask(p); }), sprintf("%y", i));
+        }
+        ctx.paint();
+        assertNeq(image(10, 10).writeToPngData(), target.writeToPngData());
+    }
+
+    private testRepeatedPictures() {
+        # the same picture as with an image of the recording
+        foreach string extend in ("repeat", "reflect", "pad", "none") {
+            foreach float scale in (1.0, 3.0) {
+                code<binary(CairoSurface, float, bool)> draw = binary sub (CairoSurface tile, float factor, bool mask) {
+                    CairoPattern p = CairoPattern::createForSurface(tile);
+                    p.setExtend(extend);
+                    p.setFilter("nearest");
+                    p.setMatrix(<CairoMatrix>{"xx": factor, "yx": 0.0, "xy": 0.0, "yy": factor, "x0": -5.0 * factor,
+                        "y0": -7.0 * factor});
+                    CairoSurface s = CairoSurface::createImage(150, 150);
+                    CairoContext ctx(s);
+                    ctx.setSourceRgb(0.0, 1.0, 0.0);
+                    ctx.translate(20.0, 10.0);
+                    if (mask) {
+                        ctx.mask(p);
+                    } else {
+                        ctx.scale(scale, scale);
+                        ctx.setSource(p);
+                        # the source stays where it is
+                        ctx.identityMatrix();
+                        ctx.paint();
+                        # and it is the same after it was used
+                        ctx.setOperator("source");
+                        ctx.paint();
+                    }
+                    return s.writeToPngData();
+                };
+                int size = (20 * scale).toInt();
+                CairoSurface tile = CairoSurface::createImage(size, size);
+                {
+                    CairoContext ctx(tile);
+                    ctx.scale(scale, scale);
+                    ctx.setSourceSurface(recording(20.0, 20.0), 0.0, 0.0);
+                    ctx.paint();
+                }
+                string label = sprintf("%s, %.1f", extend, scale);
+                if (scale == 1.0) {
+                    assertEq(draw(tile, 1.0, False), draw(recording(20.0, 20.0), 1.0, False), label);
+                    assertEq(draw(tile, 1.0, True), draw(recording(20.0, 20.0), 1.0, True), label + ", mask");
+                } else {
+                    # the pattern of the image has the scale in its matrix
+                    code<binary(CairoSurface, float)> scaled = binary sub (CairoSurface t, float factor) {
+                        CairoPattern p = CairoPattern::createForSurface(t);
+                        p.setExtend(extend);
+                        p.setFilter("nearest");
+                        p.setMatrix(<CairoMatrix>{"xx": factor, "yx": 0.0, "xy": 0.0, "yy": factor, "x0": 0.0,
+                            "y0": 0.0});
+                        CairoSurface s = CairoSurface::createImage(150, 150);
+                        CairoContext ctx(s);
+                        ctx.scale(scale, scale);
+                        ctx.setSource(p);
+                        ctx.paint();
+                        return s.writeToPngData();
+                    };
+                    assertEq(scaled(tile, scale), scaled(recording(20.0, 20.0), 1.0), label);
+                }
+            }
+        }
+    }
+
+    private testSourceKept() {
+        # a source stays the same pattern at the same place, whatever is drawn in between
+        CairoSurface tile = CairoSurface::createImage(20, 20);
+        {
+            CairoContext ctx(tile);
+            ctx.setSourceSurface(recording(20.0, 20.0), 0.0, 0.0);
+            ctx.paint();
+        }
+        code<binary(CairoSurface)> draw = binary sub (CairoSurface source) {
+            CairoPattern p = CairoPattern::createForSurface(source);
+            p.setExtend("repeat");
+            p.setFilter("nearest");
+            CairoSurface s = CairoSurface::createImage(150, 150);
+            CairoContext ctx(s);
+            ctx.translate(12.0, 7.0);
+            ctx.setSource(p);
+            ctx.identityMatrix();
+            ctx.rectangle(0.0, 0.0, 50.0, 50.0);
+            ctx.fill();
+            # a change of the pattern has an effect
+            p.setExtend("none");
+            ctx.rectangle(0.0, 60.0, 150.0, 90.0);
+            ctx.fill();
+            ctx.paintWithAlpha(0.5);
+            p.setExtend("repeat");
+            # other sources, matrices and groups in a saved state
+            ctx.save();
+            ctx.translate(33.0, 44.0);
+            ctx.setSourceSurface(source, 1.0, 1.0);
+            ctx.pushGroup();
+            ctx.setSource(p);
+            ctx.paint();
+            ctx.popGroupToSource();
+            ctx.paintWithAlpha(0.2);
+            ctx.restore();
+            ctx.rectangle(0.0, 100.0, 150.0, 50.0);
+            ctx.fill();
+            return s.writeToPngData();
+        };
+        assertEq(draw(tile), draw(recording(20.0, 20.0)));
+
+        # a recording that does not begin at the origin
+        code<binary(float, float)> shifted = binary sub (float x, float y) {
+            CairoSurface source = CairoSurface::createRecording(x, y, 20.0, 20.0);
+            {
+                CairoContext ctx(source);
+                ctx.setSourceSurface(LimitsTest::recording(20.0, 20.0), x, y);
+                ctx.paint();
+            }
+            CairoPattern p = CairoPattern::createForSurface(source);
+            p.setExtend("repeat");
+            p.setMatrix(<CairoMatrix>{"xx": 1.0, "yx": 0.0, "xy": 0.0, "yy": 1.0, "x0": x, "y0": y});
+            CairoSurface s = CairoSurface::createImage(50, 50);
+            CairoContext ctx(s);
+            ctx.setSource(p);
+            ctx.paint();
+            return s.writeToPngData();
+        };
+        assertEq(shifted(0.0, 0.0), shifted(30.0, -40.0));
+        assertNeq(CairoSurface::createImage(50, 50).writeToPngData(), shifted(30.0, -40.0));
+    }
+
+    #! returns recordings in each other, each one turned
+    private static CairoSurface nested(int count, float side) {
+        CairoSurface rv = recording(side, side);
+        for (int i = 1; i < count; ++i) {
+            CairoSurface next = CairoSurface::createRecording(0.0, 0.0, side, side);
+            CairoContext ctx(next);
+            ctx.rotate(0.1);
+            ctx.setSourceSurface(rv, 0.0, 0.0);
+            ctx.paint();
+            rv = next;
+        }
+        return rv;
+    }
+
+    private testNested() {
+        # each one can need an image of 4 MB while it is drawn
+        CairoSurface target = image(1000, 1000);
+        code<string(int, int, *bool)> draw = string sub (int count, int limit, *bool group) {
+            CairoSurface source = LimitsTest::nested(count, 1000.0);
+            return LimitsTest::limited(limit * MiB, sub () {
+                if (group) {
+                    source.writeToPngData();
+                    return;
+                }
+                CairoContext ctx(target);
+                ctx.setSourceSurface(source, 0.0, 0.0);
+                ctx.paint();
+                ctx.setSourceRgb(0.0, 0.0, 0.0);
+                ctx.maskSurface(source, 0.0, 0.0);
+            });
+        };
+        foreach bool png in (False, True) {
+            # the image that is written as PNG is one more, and its data
+            assertEq("ok", draw(1, 9, png));
+            assertEq("ok", draw(5, 30, png));
+            assertEq(Sandbox, draw(5, 15, png));
+        }
+        # only what is drawn to counts
+        assertEq("ok", limited(MiB, sub () {
+            CairoContext ctx(target);
+            ctx.rectangle(0.0, 0.0, 50.0, 50.0);
+            ctx.clip();
+            ctx.setSourceSurface(nested(5, 1000.0), 0.0, 0.0);
+            ctx.paint();
+        }));
+        assertEq("ok", limited(MiB, sub () {
+            CairoContext ctx(target);
+            ctx.setSourceSurface(nested(5, 50.0), 0.0, 0.0);
+            ctx.paint();
+        }));
+        # a repeated one needs them, too: 4 MB for the image, and 4 MB for each recording
+        foreach list<auto> i in (((30, "ok"), (15, Sandbox))) {
+            assertEq(i[1], limited(i[0] * MiB, sub () {
+                CairoPattern p = CairoPattern::createForSurface(nested(5, 1000.0));
+                p.setExtend("repeat");
+                CairoContext ctx(image(10, 10));
+                ctx.setSource(p);
+                ctx.paint();
+            }));
+        }
+    }
+
+    private testKeptImages() {
+        # an image of 4 MB counts once, as long as something refers to it
+        SandboxManager sm();
+        code<int()> used = int sub () { return (sm.getMemoryUsage() + MiB / 2) / (4 * 1000 * 1000); };
+        list<string> kinds = ("Recording", "Svg", "Ps") + (pdf ? ("Pdf",) : ());
+        foreach string kind in (kinds) {
+            list<int> counts = ();
+            assertEq("ok", limited(100 * MiB, sub () {
+                CairoSurface target = kind == "Recording" ? CairoSurface::createRecording(0.0, 0.0, 50.0, 50.0)
+                    : call_static_method("CairoSurface", "create" + kind + "ToData", 50.0, 50.0);
+                CairoContext ctx(target);
+                CairoSurface img = image(1000, 1000);
+                counts += used();
+                # two times the same image
+                ctx.setSourceSurface(img, 0.0, 0.0);
+                ctx.paint();
+                ctx.maskSurface(img, 5.0, 0.0);
+                counts += used();
+                # the image is changed: cairo keeps what it was
+                CairoContext img_ctx(img);
+                img_ctx.moveTo(0.0, 0.0);
+                img_ctx.lineTo(9.0, 9.0);
+                img_ctx.stroke();
+                counts += used();
+                img_ctx.stroke();
+                counts += used();
+                remove img_ctx;
+                ctx.setSourceSurface(img, 0.0, 0.0);
+                ctx.paint();
+                counts += used();
+                ctx.setSourceRgb(0.0, 0.0, 0.0);
+                remove img;
+                counts += used();
+                if (kind == "Recording") {
+                    # another recording has the images, too
+                    CairoSurface second = CairoSurface::createRecording();
+                    {
+                        CairoContext second_ctx(second);
+                        second_ctx.setSourceSurface(target, 0.0, 0.0);
+                        second_ctx.paint();
+                    }
+                    ctx.showPage();
+                    target.showPage();
+                    remove ctx;
+                    remove target;
+                    counts += used();
+                    second.finish();
+                } else {
+                    # the page is written
+                    ctx.showPage();
+                    counts += used();
+                    ctx.setSourceSurface(image(1000, 1000), 0.0, 0.0);
+                    ctx.paint();
+                    ctx.setSourceRgb(0.0, 0.0, 0.0);
+                    counts += used();
+                    target.showPage();
+                    counts += used();
+                    ctx.setSourceSurface(image(1000, 1000), 0.0, 0.0);
+                    ctx.paint();
+                    remove ctx;
+                    target.finish();
+                }
+                counts += used();
+            }, sm), kind);
+            assertEq((1, 1, 2, 2, 2, 2) + (kind == "Recording" ? (2, 0) : (0, 1, 0, 0)), counts, kind);
+            assertEq(0, sm.getMemoryUsage(), kind);
+        }
+
+        # a recording has no pages: it keeps its images
+        CairoSurface shown = CairoSurface::createRecording();
+        assertEq("ok", limited(20 * MiB, sub () {
+            CairoContext ctx(shown);
+            ctx.setSourceSurface(image(1000, 1000), 0.0, 0.0);
+            ctx.paint();
+            ctx.showPage();
+            shown.showPage();
+        }, sm));
+        assertEq(1, used());
+        remove shown;
+        assertEq(0, sm.getMemoryUsage());
+
+        # many images in one recording
+        assertEq(Sandbox, limited(20 * MiB, sub () {
+            CairoContext ctx(CairoSurface::createRecording());
+            for (int i = 0; i < 10; ++i) {
+                ctx.setSourceSurface(image(1000, 1000), 0.0, 0.0);
+                ctx.paint();
+            }
+        }, sm));
+        assertEq(0, sm.getMemoryUsage());
+        # the same one is changed and drawn again
+        assertEq(Sandbox, limited(20 * MiB, sub () {
+            CairoContext ctx(CairoSurface::createRecording());
+            CairoSurface img = image(1000, 1000);
+            for (int i = 0; i < 10; ++i) {
+                ctx.setSourceSurface(img, 0.0, 0.0);
+                ctx.paint();
+                (new CairoContext(img)).paint();
+            }
+        }, sm));
+        assertEq(0, sm.getMemoryUsage());
+        # a group is an image, too
+        CairoSurface holder = CairoSurface::createRecording();
+        assertEq("ok", limited(20 * MiB, sub () {
+            CairoContext ctx(holder);
+            ctx.setSourceSurface(image(1000, 1000), 0.0, 0.0);
+            ctx.paint();
+            ctx.pushGroup();
+            ctx.setSourceSurface(image(1000, 1000), 0.0, 0.0);
+            ctx.paint();
+            ctx.popGroupToSource();
+            ctx.paint();
+        }, sm));
+        assertEq(2, used());
+        remove holder;
+        assertEq(0, sm.getMemoryUsage());
+    }
+
+    private testPageSource() {
+        foreach string kind in (("Svg", "Ps") + (pdf ? ("Pdf",) : ())) {
+            code<CairoSurface(float, float)> page = CairoSurface sub (float width, float height) {
+                CairoSurface rv = call_static_method("CairoSurface", "create" + kind + "ToData", width, height);
+                CairoContext ctx(rv);
+                ctx.setSourceSurface(LimitsTest::recording(20.0, 20.0), 0.0, 0.0);
+                ctx.paint();
+                return rv;
+            };
+            code<binary(CairoSurface)> draw = binary sub (CairoSurface source) {
+                CairoSurface s = CairoSurface::createImage(50, 50);
+                CairoContext ctx(s);
+                ctx.translate(3.0, 4.0);
+                ctx.setSourceSurface(source, 5.0, 5.0);
+                ctx.identityMatrix();
+                ctx.paint();
+                ctx.setSourceRgb(0.0, 1.0, 0.0);
+                ctx.maskSurface(source, 25.0, 27.0);
+                return s.writeToPngData();
+            };
+            assertEq(draw(recording(20.0, 20.0)), draw(page(20.0, 20.0)), kind);
+            # the place of a mask
+            code<binary(float, float, float)> mask = binary sub (float move, float x, float y) {
+                CairoSurface s = CairoSurface::createImage(50, 50);
+                CairoContext ctx(s);
+                ctx.translate(move, move);
+                ctx.maskSurface(page(20.0, 20.0), x, y);
+                return s.writeToPngData();
+            };
+            assertEq(mask(25.0, 0.0, 0.0), mask(0.0, 25.0, 25.0), kind);
+            assertNeq(mask(0.0, 0.0, 0.0), mask(0.0, 25.0, 25.0), kind);
+            # 4 MB for the image, and more while the page is drawn
+            assertEq("ok", limited(24 * MiB, sub () { draw(page(1000.0, 1000.0)); }), kind);
+            assertEq(Sandbox, limited(6 * MiB, sub () { draw(page(1000.0, 1000.0)); }), kind);
+            assertEq(Limit, run(sub () { draw(page(40000.0, 1.0)); }), kind);
+            assertEq(Limit, run(sub () { draw(page(20000.0, 20000.0)); }), kind);
+            CairoSurface done = page(10.0, 10.0);
+            done.finish();
+            # nothing is drawn then
+            assertEq(CairoSurface::createImage(50, 50).writeToPngData(), draw(done), kind);
+        }
+    }
+
+    private testPageRecordings() {
+        if (!pdf) {
+            testSkip("no PDF support");
+        }
+        # returns the largest width of an image in a page of 360 points with a recording that is drawn with an operator
+        # that PDF does not have
+        code<int(int, float, *bool, *float)> width = int sub (int count, float side, *bool repeat, *float page) {
+            CairoSurface s = CairoSurface::createPdfToData(page ?? 360.0, page ?? 360.0);
+            CairoContext ctx(s);
+            ctx.setOperator("xor");
+            CairoPattern p = CairoPattern::createForSurface(LimitsTest::nested(count, side));
+            if (repeat) {
+                p.setExtend("repeat");
+            }
+            ctx.setSource(p);
+            ctx.paint();
+            s.finish();
+            string text = binary_to_string(s.getData(), "ISO-8859-1");
+            return max(map $1.toInt(), (text =~ x/\/Width (\d+)/g));
+        };
+        # with a memory limit of 16 MB, all images of a page can need 4 MB: the more recordings, the fewer pixels
+        hash<string, int> sizes;
+        foreach list<auto> i in ((("one", 1, 360.0, False), ("five", 5, 360.0, False), ("tile", 1, 50.0, True),
+            ("large tile", 1, 3600.0, True))) {
+            assertEq("ok", limited(16 * MiB, sub () { sizes{i[0]} = width(i[1], i[2], i[3]); }), i[0]);
+        }
+        assertTrue(sizes.one > 500 && sizes.one <= 600, sprintf("%y", sizes));
+        assertTrue(sizes.five > 300 && sizes.five <= 400, sprintf("%y", sizes));
+        assertTrue(sizes.tile > 650 && sizes.tile <= 730, sprintf("%y", sizes));
+        assertTrue(sizes."large tile" > 60 && sizes."large tile" <= 120, sprintf("%y", sizes));
+        checkGrowth(40 * MiB, sub () {
+            assertEq("ok", limited(16 * MiB, sub () { width(1, 10000.0, True); }));
+        }, "a large recording that is repeated on a page");
+        # without a memory limit, all images of a page can need 256 MB
+        assertEq("ok", run(sub () { sizes.page = width(5, 1500.0, False, 1500.0); }));
+        assertTrue(sizes.page > 2800 && sizes.page <= 3100, sprintf("%y", sizes));
+        # and an image can have 18 million pixels
+        assertEq("ok", run(sub () { sizes.pixels = width(1, 1500.0, False, 1500.0); }));
+        assertTrue(sizes.pixels > 4200 && sizes.pixels <= 4250, sprintf("%y", sizes));
+        # no side is longer than cairo's largest image, also for a repeated recording: 32765 pixels for 12000
+        # points are 983 for 360
+        {
+            CairoSurface s = CairoSurface::createPdfToData(360.0, 360.0);
+            CairoContext ctx(s);
+            ctx.setOperator("xor");
+            CairoPattern p = CairoPattern::createForSurface(recording(12000.0, 5.0));
+            p.setExtend("repeat");
+            ctx.setSource(p);
+            ctx.paint();
+            s.finish();
+            assertRegex("/Width 98[0-4]\\b", binary_to_string(s.getData(), "ISO-8859-1"));
+        }
+
+        # a repeated recording in a group of a page has the resolution of the page, if it is not too large for that
+        foreach list<auto> i in (((72.0, 72.0, "/Width 30[0-2]\\b"), (12000.0, 10.0, "/Width 1200[0-2]\\b"))) {
+            CairoSurface s = CairoSurface::createPdfToData(200.0, 200.0);
+            CairoContext ctx(s);
+            ctx.pushGroup();
+            CairoPattern p = CairoPattern::createForSurface(recording(i[0], i[1]));
+            p.setExtend("repeat");
+            ctx.setSource(p);
+            ctx.paint();
+            ctx.popGroupToSource();
+            ctx.paint();
+            s.finish();
+            assertRegex(i[2], binary_to_string(s.getData(), "ISO-8859-1"));
+        }
+    }
+
+    private testSvg() {
+        if (!svg) {
+            testSkip("no librsvg");
+        }
+        string doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\">"
+            "<rect width=\"5\" height=\"5\"/></svg>";
+        string path = dir + "/a.svg";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(doc);
+        f.close();
+        CairoSvgReader reader(binary(doc));
+        CairoSurface s = image(10, 10);
+        hash<string, code> calls = {
+            "data": sub () { new CairoSvgReader(binary(doc)); },
+            "file": sub () { new CairoSvgReader(path); },
+            "renderTo": sub () { reader.renderTo(new CairoContext(s)); },
+            "getInkRect": sub () { auto x = reader.getInkRect(); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            binary before = s.writeToPngData();
+            assertEq(Limit, limited(64 * MiB, i.value), i.key);
+            assertEq(before, s.writeToPngData(), i.key);
+            assertEq("ok", run(i.value), i.key);
+            assertEq(i.key != "renderTo", before == s.writeToPngData(), i.key);
+        }
+        assertEq((9.0, 9.0), (reader.getWidth(), reader.getHeight()));
+
+        # an image that a recording refers to is changed by a document
+        SandboxManager sm();
+        CairoSurface holder = CairoSurface::createRecording(0.0, 0.0, 50.0, 50.0);
+        CairoSurface img;
+        assertEq("ok", limited(20 * MiB, sub () {
+            img = image(1000, 1000);
+            CairoContext ctx(holder);
+            ctx.setSourceSurface(img, 0.0, 0.0);
+            ctx.paint();
+        }, sm));
+        binary recorded = holder.writeToPngData();
+        reader.renderTo(new CairoContext(img));
+        assertEq(recorded, holder.writeToPngData());
+        # the old content belongs to the recording alone
+        assertGt(3999999, sm.getMemoryUsage());
+        remove holder;
+        assertEq(0, sm.getMemoryUsage());
+    }
+
+    private testLargeText() {
+        code hole = sub (CairoContext ctx) {
+            ctx.rectangle(30.0, 5.0, 20.0, 20.0);
+            ctx.rectangle(35.0, 10.0, 10.0, 10.0);
+            ctx.fill();
+        };
+        # returns the picture and the point after the text
+        code<list<auto>(float, bool, *float)> text = list<auto> sub (float size, bool as_path, *float scale) {
+            CairoSurface s = CairoSurface::createImage(400, 400);
+            CairoContext ctx(s);
+            ctx.selectFontFace("sans", "normal", "normal");
+            # the same size, by a scale
+            ctx.setFontSize(size / (scale ?? 1.0));
+            ctx.setFillRule("even-odd");
+            code scaled = sub (float x, float y) {
+                ctx.scale(x, y);
+            };
+            # the path before the text is kept
+            ctx.rectangle(5.0, 5.0, 10.0, 10.0);
+            ctx.moveTo(20.0, 380.0);
+            if (as_path) {
+                ctx.newPath();
+                ctx.moveTo(20.0, 380.0);
+                ctx.setFillRule("winding");
+                ctx.textPath("Ab");
+                hash<auto> point = ctx.getCurrentPoint();
+                ctx.fill();
+                ctx.rectangle(5.0, 5.0, 10.0, 10.0);
+                ctx.fill();
+                ctx.setFillRule("even-odd");
+                hole(ctx);
+                return (s.writeToPngData(), point);
+            }
+            float f = scale ?? 1.0;
+            scaled(f, f);
+            ctx.showText("Ab");
+            scaled(1.0 / f, 1.0 / f);
+            hash<auto> point = ctx.getCurrentPoint();
+            ctx.fill();
+            # the rule for filling is kept
+            hole(ctx);
+            return (s.writeToPngData(), point);
+        };
+        list<auto> a = text(300.0, True);
+        list<auto> b = text(300.0, False);
+        assertEq(a[0], b[0]);
+        assertFloatEq(a[1].x, b[1].x, 0.01);
+        assertFloatEq(a[1].y, b[1].y, 0.01);
+        assertGt(200.0, b[1].x);
+        assertEq(a[0], text(300.0, False, 30.0)[0]);
+        # a page has the characters as a font
+        CairoSurface page = CairoSurface::createSvgToData(400.0, 400.0);
+        CairoContext page_ctx(page);
+        page_ctx.setFontSize(300.0);
+        page_ctx.moveTo(20.0, 380.0);
+        page_ctx.showText("Ab");
+        page.finish();
+        assertRegex("glyph", binary_to_string(page.getData(), "UTF-8"));
+        # below the limit, a character is drawn from its image, as before
+        assertNeq(text(60.0, True)[0], text(60.0, False)[0]);
+        assertEq(text(65.0, True)[0], text(65.0, False)[0]);
+
+        checkGrowth(12 * MiB, sub () {
+            CairoSurface s = CairoSurface::createImage(50, 50);
+            CairoContext ctx(s);
+            ctx.selectFontFace("sans", "normal", "normal");
+            ctx.setFontSize(20.0);
+            # also if the scale makes it large
+            ctx.scale(80.0, 80.0);
+            for (int i = 0; i < 5; ++i) {
+                ctx.moveTo(0.0, 0.5);
+                ctx.showText(chr(65 + i));
+            }
+        }, "characters of 1600 pixels");
+    }
+
+    #! returns a recording with a character
+    private static CairoSurface letter(float size, *string text) {
+        CairoSurface rv = CairoSurface::createRecording(0.0, 0.0, 100.0, 100.0);
+        CairoContext ctx(rv);
+        ctx.setFontSize(size);
+        ctx.moveTo(0.0, 80.0);
+        ctx.showText(text ?? "a");
+        return rv;
+    }
+
+    #! draws a surface to another one
+    private static drawTo(CairoSurface target, CairoSurface source, *hash<CairoMatrix> matrix, *string extend,
+            *bool mask) {
+        CairoContext ctx(target);
+        if (matrix) {
+            ctx.setMatrix(matrix);
+        }
+        CairoPattern p = CairoPattern::createForSurface(source);
+        if (extend) {
+            p.setExtend(extend);
+        }
+        if (mask) {
+            ctx.mask(p);
+        } else {
+            ctx.setSource(p);
+            ctx.paint();
+        }
+    }
+
+    private static hash<CairoMatrix> matrix(float xx, float yy, float xy = 0.0, float yx = 0.0) {
+        return <CairoMatrix>{"xx": xx, "yy": yy, "xy": xy, "yx": yx, "x0": 0.0, "y0": 0.0};
+    }
+
+    private testDrawnText() {
+        # cairo keeps the images of the characters: with a memory limit, there are none of more than 64 pixels
+        int bytes = 16 * MiB;
+        code check = sub (string expected, code c, string label) {
+            assertEq(expected, LimitsTest::limited(bytes, c, files()), label);
+            assertEq("ok", LimitsTest::run(c), label);
+        };
+        CairoSurface image = CairoSurface::createImage(400, 400);
+        CairoSurface small = letter(32.0);
+        # the text would have 64 pixels, or a little more
+        float root = sqrt(2.0);
+        foreach hash<auto> i in ({
+            "same": matrix(2.0, 2.0),
+            "x": matrix(2.0, 0.1),
+            "y": matrix(0.1, 2.0),
+            "rotated": matrix(root, root, -root, root),
+            "sheared": matrix(1.0, 0.5, sqrt(2.8125), 0.0),
+        }.pairIterator()) {
+            hash<CairoMatrix> larger = i.value;
+            map larger{$1} *= 1.01, ("xx", "yx", "xy", "yy");
+            foreach *string extend in ((NOTHING, "repeat")) {
+                if (extend && inlist(i.key, ("rotated", "sheared"))) {
+                    # the image of the recording that is repeated has the size of the rectangle around it
+                    continue;
+                }
+                foreach bool mask in (False, True) {
+                    string label = sprintf("%s %y %y", i.key, extend, mask);
+                    check("ok", sub () { drawTo(image, small, i.value, extend, mask); }, label);
+                    check(Limit, sub () { drawTo(image, small, larger, extend, mask); }, label);
+                }
+            }
+        }
+        # the last digits of a rotated matrix do not matter
+        check("ok", sub () {
+            for (int i = 1; i < 90; ++i) {
+                float c = cos(i * M_PI / 180);
+                float s = sin(i * M_PI / 180);
+                drawTo(image, small, matrix(2 * c, 2 * c, -2 * s, 2 * s));
+            }
+        }, "angles");
+        # the matrix of the pattern counts, too
+        code pattern = sub (float scale) {
+            CairoContext ctx(image);
+            CairoPattern p = CairoPattern::createForSurface(small);
+            p.setMatrix(matrix(1 / scale, 1 / scale));
+            ctx.setSource(p);
+            ctx.paint();
+        };
+        check("ok", sub () { pattern(2.0); }, "pattern");
+        check(Limit, sub () { pattern(2.1); }, "pattern");
+        # text that is larger in the recording itself is a path there
+        check("ok", sub () { drawTo(image, letter(65.0), matrix(50.0, 50.0)); }, "path");
+        # a recording without borders is not repeated
+        CairoSurface endless = CairoSurface::createRecording();
+        CairoContext endless_ctx(endless);
+        endless_ctx.setFontSize(32.0);
+        endless_ctx.moveTo(0.0, 80.0);
+        endless_ctx.showText("a");
+        foreach *string extend in ((NOTHING, "repeat")) {
+            check("ok", sub () { drawTo(image, endless, matrix(2.0, 2.0), extend); }, "endless");
+            check(Limit, sub () { drawTo(image, endless, matrix(2.1, 2.1), extend); }, "endless");
+        }
+
+        # a recording in a recording
+        foreach *string extend in ((NOTHING, "repeat")) {
+            CairoSurface outer = CairoSurface::createRecording(0.0, 0.0, 200.0, 200.0);
+            drawTo(outer, small, matrix(1.5, 1.5), extend);
+            string label = sprintf("%y", extend);
+            check("ok", sub () { drawTo(image, outer, matrix(1.3, 1.3)); }, label);
+            # a repeated one is an image there
+            check(extend ? "ok" : Limit, sub () { drawTo(image, outer, matrix(1.4, 1.4)); }, label);
+            check("ok", sub () { outer.writeToPngData(); }, label);
+        }
+        {
+            CairoSurface outer = CairoSurface::createRecording(0.0, 0.0, 200.0, 200.0);
+            drawTo(outer, small, matrix(2.1, 2.1));
+            check(Limit, sub () { outer.writeToPngData(); }, "PNG data");
+            check(Limit, sub () { outer.writeToPng(dir + "/text.png"); }, "PNG file");
+            check(Limit, sub () { drawTo(image, outer); }, "drawn");
+        }
+
+        # a page that is a source has one pixel for each point
+        list<string> kinds = ("Svg", "Ps");
+        if (pdf) {
+            kinds += "Pdf";
+        }
+        foreach string kind in (kinds) {
+            code<CairoSurface(float, *float)> page = CairoSurface sub (float size, *float scale) {
+                CairoSurface rv = call_static_method("CairoSurface", "create" + kind + "ToData", 100.0, 100.0);
+                if (scale) {
+                    LimitsTest::drawTo(rv, LimitsTest::letter(size), LimitsTest::matrix(scale, scale));
+                    return rv;
+                }
+                CairoContext ctx(rv);
+                ctx.setFontSize(size);
+                ctx.moveTo(0.0, 80.0);
+                ctx.showText("a");
+                return rv;
+            };
+            check("ok", sub () { drawTo(image, page(64.0)); }, kind);
+            CairoSurface large = page(65.0);
+            check(Limit, sub () { drawTo(image, large); }, kind);
+            # with a memory limit, large text is a path on a page, too
+            check("ok", sub () { drawTo(image, page(65.0)); }, kind);
+            code<string(float)> data = string sub (float size) {
+                CairoSurface s = page(size);
+                s.finish();
+                return binary_to_string(s.getData(), "ISO-8859-1");
+            };
+            # the largest one does not fit on the page
+            foreach list<auto> i in (((64.0, True), (65.0, False), (5000.0, False))) {
+                bool font;
+                string marker = kind == "Svg" ? "<g id=\"glyph" : "/Font";
+                assertEq("ok", limited(bytes, sub () { font = data(i[0]).find(marker) >= 0; }), kind);
+                assertEq(i[1], font, sprintf("%s %y", kind, i));
+                if (i[0] < 100.0) {
+                    assertGe(0, data(i[0]).find(marker), sprintf("%s %y", kind, i));
+                }
+            }
+            checkGrowth(12 * MiB, sub () {
+                assertEq("ok", limited(64 * MiB, sub () {
+                    map data(3000.0 + $1), xrange(0, 8);
+                }));
+            }, "characters of 3000 points");
+            # a recording is refused if its text gets larger than that, on a page and in a group of a page
+            check("ok", sub () { page(32.0, 2.0).finish(); }, kind);
+            check(Limit, sub () { page(32.0, 2.1); }, kind);
+            check("ok", sub () { drawTo(image, page(32.0, 2.0)); }, kind);
+            check(Limit, sub () {
+                CairoSurface s = page(10.0);
+                CairoContext ctx(s);
+                ctx.pushGroup();
+                ctx.scale(2.1, 2.1);
+                ctx.setSourceSurface(small, 0.0, 0.0);
+                ctx.paint();
+                ctx.popGroupToSource();
+                ctx.paint();
+            }, kind);
+            check(Limit, sub () { drawTo(page(10.0), small, matrix(2.1, 2.1), "repeat"); }, kind);
+            # in a group, a recording that is repeated has the pixels of the page only if its text does not get too
+            # large
+            check("ok", sub () {
+                CairoContext ctx(page(10.0));
+                ctx.pushGroup();
+                CairoPattern p = CairoPattern::createForSurface(small);
+                p.setExtend("repeat");
+                ctx.setSource(p);
+                ctx.paint();
+            }, kind);
+            # a page can be larger where it is drawn: it is an image
+            check("ok", sub () { drawTo(image, page(64.0), matrix(4.0, 4.0)); }, kind);
+            string huge = run(sub () { page(1e300).finish(); });
+            assertEq(huge, limited(bytes, sub () { page(1e300).finish(); }), kind);
+            # a page that already has very large text can still be used
+            foreach float scale in ((100.0, 1e30, 1e150)) {
+                CairoSurface old = page(32.0, scale);
+                assertEq("ok", limited(bytes, sub () {
+                    drawTo(old, letter(10.0));
+                    old.finish();
+                }), sprintf("%s %g", kind, scale));
+            }
+            # the text of a page that was written does not count for the next one
+            foreach bool by_context in (False, True) {
+                CairoSurface s = page(65.0);
+                if (by_context) {
+                    (new CairoContext(s)).showPage();
+                } else {
+                    s.showPage();
+                }
+                check("ok", sub () { drawTo(image, s); }, kind);
+            }
+        }
+
+        # a page of 360 points with parts that are written as images: these have fewer pixels if the text is large
+        foreach string kind in (kinds) {
+            if (kind == "Svg") {
+                continue;
+            }
+            # returns the widths of the images on the pages
+            code<list<int>(list<float>, *float, *bool)> widths = list<int> sub (list<float> sizes, *float scale,
+                    *bool repeat) {
+                CairoSurface s = call_static_method("CairoSurface", "create" + kind + "ToData", 360.0, 360.0);
+                foreach float size in (sizes) {
+                    CairoContext ctx(s);
+                    if (repeat) {
+                        LimitsTest::drawTo(s, LimitsTest::letter(size), LimitsTest::matrix(scale, scale), "repeat");
+                    } else if (scale) {
+                        ctx.save();
+                        ctx.scale(scale, scale);
+                        ctx.pushGroup();
+                        ctx.setSourceSurface(LimitsTest::letter(size), 0.0, 0.0);
+                        ctx.paint();
+                        ctx.popGroupToSource();
+                        ctx.paint();
+                        ctx.restore();
+                    } else {
+                        ctx.setFontSize(size);
+                        ctx.moveTo(10.0, 300.0);
+                        ctx.showText("a");
+                    }
+                    ctx.setSourceRgba(1.0, 0.0, 0.0, 0.5);
+                    ctx.setOperator("xor");
+                    ctx.rectangle(0.0, 0.0, 360.0, 360.0);
+                    ctx.fill();
+                    ctx.showPage();
+                }
+                s.finish();
+                list<int> rv = map $1.toInt(), (binary_to_string(s.getData(), "ISO-8859-1") =~ x/\/Width (\d+)/g);
+                # in a PDF file, each image is followed by the one with its transparency
+                return kind == "Pdf" ? (map rv[$1], xrange(0, rv.size() - 1, 2)) : rv;
+            };
+            list<int> all = ();
+            # text of 60 points has 64 pixels if the page of 360 has 384; larger text is a path
+            assertEq("ok", limited(64 * MiB, sub () { all = widths((60.0, 10.0, 30.0, 144.0)); }), kind);
+            assertEq(4, all.size(), sprintf("%s %y", kind, all));
+            assertTrue(all[0] >= 383 && all[0] <= 386, sprintf("%s %y", kind, all));
+            assertGt(1000, all[1], sprintf("%s %y", kind, all));
+            assertTrue(all[2] >= 767 && all[2] <= 770, sprintf("%s %y", kind, all));
+            assertGt(1000, all[3], sprintf("%s %y", kind, all));
+            # the same through a recording and a group
+            assertEq("ok", limited(64 * MiB, sub () { all = widths((30.0,), 2.0); }), kind);
+            assertTrue(all[0] >= 383 && all[0] <= 386, sprintf("%s %y", kind, all));
+            # and through one that is repeated
+            assertEq("ok", limited(64 * MiB, sub () { all = widths((30.0,), 2.0, True); }), kind);
+            assertTrue(all.size() > 0, kind);
+            assertTrue(max(all) >= 383 && max(all) <= 386, sprintf("%s %y", kind, all));
+            # without a memory limit, there are 300 pixels for an inch
+            all = widths((60.0,));
+            assertTrue(all[0] >= 1499 && all[0] <= 1502, sprintf("%s %y", kind, all));
+        }
+
+        checkGrowth(24 * MiB, sub () {
+            assertEq("ok", limited(64 * MiB, sub () {
+                for (int i = 0; i < 26; ++i) {
+                    assertEq(Limit, LimitsTest::run(sub () {
+                        LimitsTest::drawTo(image, LimitsTest::letter(60.0, chr(65 + i)),
+                            LimitsTest::matrix(40.0, 40.0));
+                    }));
+                }
+            }));
+        }, "characters of 2400 pixels");
+    }
+
+    private testPageSize() {
+        list<string> kinds = ("Svg", "Ps");
+        if (pdf) {
+            kinds += "Pdf";
+        }
+        foreach string kind in (kinds) {
+            code make = sub (float w, float h) {
+                call_static_method("CairoSurface", "create" + kind + "ToData", w, h);
+            };
+            code file = sub (float w, float h) {
+                call_static_method("CairoSurface", "create" + kind, dir + "/page", w, h);
+            };
+            foreach code c in ((make, file)) {
+                assertEq("ok", run(sub () { c(100.0, 100.0); }), kind);
+                assertEq("CAIRO-ERROR", run(sub () { c(0.0, 100.0); }), kind);
+                assertEq("CAIRO-ERROR", run(sub () { c(100.0, -1.0); }), kind);
+                assertEq("CAIRO-ERROR", run(sub () { c(@nan@, 100.0); }), kind);
+                assertEq("CAIRO-ERROR", run(sub () { c(100.0, @nan@); }), kind);
+                assertEq(Limit, run(sub () { c(@inf@, 100.0); }), kind);
+                assertEq(Limit, run(sub () { c(100.0, 1000001.0); }), kind);
+            }
+        }
+        CairoSurface ps = CairoSurface::createPsToData(10.0, 10.0);
+        assertEq("CAIRO-ERROR", run(sub () { ps.setPsSize(0.0, 1.0); }));
+        assertEq(Limit, run(sub () { ps.setPsSize(1e9, 1.0); }));
+        ps.setPsSize(20.0, 30.0);
+        assertEq((20, 30), (ps.getWidth(), ps.getHeight()));
+        if (pdf) {
+            CairoSurface s = CairoSurface::createPdfToData(10.0, 10.0);
+            assertEq("CAIRO-ERROR", run(sub () { s.setPdfSize(@nan@, 1.0); }));
+            assertEq(Limit, run(sub () { s.setPdfSize(1.0, 1e9); }));
+            s.setPdfSize(20.0, 30.0);
+            assertEq((20, 30), (s.getWidth(), s.getHeight()));
+        }
+    }
+
+    private testFallback() {
+        if (!pdf) {
+            testSkip("no PDF support");
+        }
+        # returns the width of the image in a page with an operator that PDF does not have
+        code<int(int, *bool, *string, *int)> width = int sub (int size, *bool resize, *string kind, *int height) {
+            float first = resize ? 10.0 : size.toFloat();
+            kind = kind ?? "Pdf";
+            CairoSurface s = call_static_method("CairoSurface", "create" + kind + "ToData", first,
+                height ? height.toFloat() : first);
+            if (resize) {
+                call_object_method(s, "set" + kind + "Size", size.toFloat(), size.toFloat());
+            }
+            CairoContext ctx(s);
+            ctx.setSourceRgba(1.0, 0.0, 0.0, 0.5);
+            ctx.setOperator("xor");
+            ctx.rectangle(0.0, 0.0, size.toFloat(), size.toFloat());
+            ctx.fill();
+            s.finish();
+            string text = binary_to_string(s.getData(), "ISO-8859-1");
+            return (text =~ x/\/Width (\d+)/)[0].toInt();
+        };
+        # 300 pixels per inch for a small page
+        int small = width(72);
+        assertTrue(small >= 299 && small <= 302, sprintf("%d", small));
+        # with a memory limit, the image has fewer pixels: 16 MiB / 32 = 724 x 724 pixels
+        foreach bool resize in (False, True) {
+            int fewer = 0;
+            foreach string kind in ("Pdf", "Ps") {
+                assertEq("ok", limited(16 * MiB, sub () { fewer = width(360, resize, kind); }));
+                assertTrue(fewer >= 700 && fewer <= 730, sprintf("%s %d", kind, fewer));
+            }
+        }
+        # no side has more pixels than an image can have
+        int side = width(50000, False, "Pdf", 1);
+        assertTrue(side > 32000 && side <= 32767, sprintf("%d", side));
+    }
+
+    private testOutput() {
+        # returns the output of a page with many lines
+        code<binary(int)> lines = binary sub (int count) {
+            CairoSurface s = CairoSurface::createSvgToData(1000.0, 1000.0);
+            CairoContext ctx(s);
+            for (int i = 0; i < count; ++i) {
+                ctx.moveTo(i.toFloat(), 0.0);
+                ctx.lineTo(1000.0, i.toFloat());
+                ctx.stroke();
+            }
+            s.finish();
+            return s.getData();
+        };
+        binary all = lines(5000);
+        assertGt(800000, all.size());
+        assertEq("ok", limited(8 * MiB, sub () { assertEq(all, lines(5000)); }));
+        assertEq(Limit, limited(MiB / 2, sub () { lines(5000); }));
+        # each use of the surface says so
+        list<string> refused = pdf ? () : (Limit, Limit);
+        limited(MiB / 2, sub () {
+            if (!pdf) {
+                return;
+            }
+            CairoSurface s = CairoSurface::createPdfToData(1000.0, 1000.0);
+            CairoContext ctx(s);
+            refused += LimitsTest::run(sub () {
+                for (int i = 0; i < 200000; ++i) {
+                    ctx.moveTo(i.toFloat(), 0.0);
+                    ctx.lineTo(1000.0, i.toFloat());
+                    ctx.stroke();
+                    if (!(i % 5000)) {
+                        ctx.showPage();
+                    }
+                }
+            });
+            refused += LimitsTest::run(sub () { s.getData(); });
+        });
+        assertEq((Limit, Limit), refused);
+        # a PNG image, too
+        CairoSurface noise = CairoSurface::createImage(400, 400);
+        CairoContext ctx(noise);
+        for (int i = 0; i < 400; ++i) {
+            ctx.setSourceRgb((i * 37 % 256) / 256.0, (i * 91 % 256) / 256.0, (i * 13 % 256) / 256.0);
+            ctx.arc(i.toFloat(), (i * 7 % 400).toFloat(), 40.0, 0.0, 6.3);
+            ctx.fill();
+        }
+        int size = noise.writeToPngData().size();
+        assertGt(50000, size);
+        assertEq(Limit, limited(20000, sub () { noise.writeToPngData(); }));
+    }
+
+    private testOutputLifetime() {
+        # a surface that writes to memory is written to until the last one that uses it is gone, also without its object
+        list<string> kinds = ("Svg", "Ps");
+        if (pdf) {
+            kinds += "Pdf";
+        }
+        foreach string kind in (kinds) {
+            CairoSurface target = CairoSurface::createImage(10, 10);
+            CairoContext ctx(target);
+            *CairoPattern pattern;
+            {
+                CairoSurface page = call_static_method("CairoSurface", "create" + kind + "ToData", 10.0, 10.0);
+                CairoContext page_ctx(page);
+                page_ctx.setSourceRgb(1.0, 0.0, 0.0);
+                page_ctx.paint();
+                pattern = CairoPattern::createForSurface(page);
+            }
+            ctx.setSource(pattern);
+            ctx.paint();
+            remove pattern;
+            remove ctx;
+            assertEq((10, 10), (target.getWidth(), target.getHeight()), kind);
+        }
+    }
+
+    #! runs code in a process of its own that gets no more than "more" bytes of additional address space
+    private static string withoutMemory(string setup, int more, string c) {
+        string path = tmp_location() + "/" + get_random_string(20) + ".q";
+        on_exit unlink(path);
+        File f();
+        f.open2(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        f.write(sprintf("%%modern\n%%requires cairo\n%%exec-class T\nclass T {\n    constructor() {\n"
+            "        %s\n"
+            "        int size = (map ($1 =~ x/([0-9]+)/)[0].toInt(), File::readTextFile(\"/proc/self/status\")"
+            ".split(\"\\n\"), $1 =~ /^VmSize/)[0] * 1024;\n"
+            "        backquote(sprintf(\"prlimit --pid %%d --as=%%d\", getpid(), size + %d));\n"
+            "        try {\n            %s\n            print(\"ok\");\n"
+            "        } catch (hash<ExceptionInfo> ex) {\n            print(ex.err);\n        }\n    }\n}\n",
+            setup, more, c));
+        f.close();
+        return backquote("qore " + path + " 2>&1");
+    }
+
+    private testNoMemory() {
+        # no computer has the memory for this: a small page with a recording that is repeated and has a very large size
+        # there, as the source of an image
+        CairoSurface page = CairoSurface::createSvgToData(1.0, 1.0);
+        drawTo(page, recording(10.0, 5.0), matrix(1e8, 1e8), "repeat");
+        code c = sub () { drawTo(CairoSurface::createImage(10, 10), page); };
+        assertEq(Limit, run(c));
+        assertRegex("memory, which the system does not have", reason(c));
+        assertEq(Limit, limited(64 * MiB, c));
+
+        if (!is_dir("/proc/self") || system("which prlimit > /dev/null 2>&1")) {
+            testSkip("this needs /proc and prlimit");
+        }
+        # the process goes on
+        string setup = "CairoSurface::createImage(10, 10); ";
+        assertEq("ok", LimitsTest::withoutMemory(setup, 300 * MiB, "CairoSurface::createImage(1000, 1000);"));
+        assertEq(Limit, LimitsTest::withoutMemory(setup, 60 * MiB, "CairoSurface::createImage(8000, 8000);"));
+    }
+
+    private testReasons() {
+        binary ok = png(3, 1, 8, NOTHING, <00102030>);
+        assertRegex("an image can have up to", reason(sub () {
+            CairoSurface::createImageFromPngData(png(30000, 30000));
+        }));
+        assertRegex("not a PNG image", reason(sub () { CairoSurface::createImageFromPngData(ok.substr(0, 32)); }));
+        assertRegex("not a regular file", reason(sub () { CairoSurface::createImageFromPng(dir); }));
+    }
+
+    private testActions() {
+        code<auto(string, hash<auto>)> request = auto sub (string name, hash<auto> req) {
+            return DataProvider::getFactoryObjectFromString("cairo/" + name).doRequest(req);
+        };
+        assertEq(Limit, run(sub () { request("image/create", {"width": 30000, "height": 30000,
+            "commands": ({"op": "paint"},)}); }));
+        binary small = image(10, 10).writeToPngData();
+        assertEq(Limit, run(sub () {
+            request("image/resize", {"data": small, "target_width": 30000, "target_height": 30000});
+        }));
+        assertEq(Limit, run(sub () { request("image/get-info", {"data": png(30000, 30000)}); }));
+    }
+}

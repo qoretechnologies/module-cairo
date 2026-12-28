@@ -25,16 +25,18 @@
 */
 
 #include "CairoSurface.h"
+#include "CairoPng.h"
 #include "cairo-module.h"
 
+#include <algorithm>
 #include <cassert>
-#include <cstring>
+#include <cmath>
+#include <memory>
 
 // SVG surface to file
 QoreCairoSurface::QoreCairoSurface(const std::string& path, double width, double height,
         ExceptionSink* xsink) : type(CST_SVG), surface_width(width), surface_height(height) {
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "surface dimensions must be positive (%.2f x %.2f)", width, height);
+    if (cairo_check_page_size(width, height, xsink)) {
         return;
     }
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
@@ -44,26 +46,24 @@ QoreCairoSurface::QoreCairoSurface(const std::string& path, double width, double
     if (qore_check_cancel(xsink, "SVG surface create")) {
         return;
     }
-    surface = cairo_svg_surface_create(path.c_str(), width, height);
-    checkStatus(xsink);
+    initVector(cairo_svg_surface_create(path.c_str(), width, height), nullptr, xsink);
 }
 
 // SVG surface to memory
 QoreCairoSurface::QoreCairoSurface(double width, double height, bool svg, ExceptionSink* xsink)
         : type(CST_SVG_STREAM), surface_width(width), surface_height(height) {
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "surface dimensions must be positive (%.2f x %.2f)", width, height);
+    if (cairo_check_page_size(width, height, xsink)) {
         return;
     }
-    surface = cairo_svg_surface_create_for_stream(writeCallback, &stream_data, width, height);
-    checkStatus(xsink);
+    std::unique_ptr<CairoOutput> out(new CairoOutput);
+    cairo_surface_t* s = cairo_svg_surface_create_for_stream(CairoOutput::write, out.get(), width, height);
+    initVector(s, out.release(), xsink);
 }
 
 // PS surface to file
 QoreCairoSurface::QoreCairoSurface(const std::string& path, double width, double height, bool ps,
         ExceptionSink* xsink) : type(CST_PS), surface_width(width), surface_height(height) {
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "surface dimensions must be positive (%.2f x %.2f)", width, height);
+    if (cairo_check_page_size(width, height, xsink)) {
         return;
     }
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
@@ -73,30 +73,38 @@ QoreCairoSurface::QoreCairoSurface(const std::string& path, double width, double
     if (qore_check_cancel(xsink, "PostScript surface create")) {
         return;
     }
-    surface = cairo_ps_surface_create(path.c_str(), width, height);
-    checkStatus(xsink);
+    initVector(cairo_ps_surface_create(path.c_str(), width, height), nullptr, xsink);
 }
 
 // PS surface to memory
 QoreCairoSurface::QoreCairoSurface(double width, double height, ExceptionSink* xsink)
         : type(CST_PS_STREAM), surface_width(width), surface_height(height) {
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "surface dimensions must be positive (%.2f x %.2f)", width, height);
+    if (cairo_check_page_size(width, height, xsink)) {
         return;
     }
-    surface = cairo_ps_surface_create_for_stream(writeCallback, &stream_data, width, height);
-    checkStatus(xsink);
+    std::unique_ptr<CairoOutput> out(new CairoOutput);
+    cairo_surface_t* s = cairo_ps_surface_create_for_stream(CairoOutput::write, out.get(), width, height);
+    initVector(s, out.release(), xsink);
 }
 
 // Image surface
-QoreCairoSurface::QoreCairoSurface(int width, int height, cairo_format_t format, ExceptionSink* xsink)
+QoreCairoSurface::QoreCairoSurface(int64 width, int64 height, cairo_format_t format, ExceptionSink* xsink)
         : type(CST_IMAGE), surface_width(width), surface_height(height) {
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "image dimensions must be positive (%d x %d)", width, height);
+    if (cairo_check_image_size(width, height, xsink)) {
         return;
     }
-    surface = cairo_image_surface_create(format, width, height);
+    // cairo uses a byte or more for each pixel when it draws to an image with one bit for each
+    double line = std::max(static_cast<double>(cairo_format_stride_for_width(format, static_cast<int>(width))),
+        static_cast<double>(width));
+    CairoReservation memory;
+    if (memory.reserve(line * height, "the image", xsink)) {
+        return;
+    }
+    surface = cairo_image_surface_create(format, static_cast<int>(width), static_cast<int>(height));
     checkStatus(xsink);
+    if (!*xsink) {
+        memory.attach(surface, xsink);
+    }
 }
 
 // Image surface from PNG file
@@ -108,49 +116,107 @@ QoreCairoSurface::QoreCairoSurface(const std::string& path, ExceptionSink* xsink
     if (qore_check_cancel(xsink, "PNG file load")) {
         return;
     }
-    surface = cairo_image_surface_create_from_png(path.c_str());
-    cairo_status_t status = cairo_surface_status(surface);
-    if (status != CAIRO_STATUS_SUCCESS) {
-        xsink->raiseException("CAIRO-ERROR", "failed to load PNG from '%s': %s",
-            path.c_str(), cairo_status_to_string(status));
-        if (surface) {
-            cairo_surface_destroy(surface);
-            surface = nullptr;
-        }
-        return;
+    PngSource source(path, xsink);
+    if (!*xsink) {
+        loadPng(source, ("from '" + path + "'").c_str(), xsink);
     }
-    surface_width = cairo_image_surface_get_width(surface);
-    surface_height = cairo_image_surface_get_height(surface);
 }
 
 // Image surface from PNG binary data
 QoreCairoSurface::QoreCairoSurface(const BinaryNode* data, ExceptionSink* xsink) : type(CST_IMAGE) {
-    PngReadData rd;
-    rd.data = reinterpret_cast<const unsigned char*>(data->getPtr());
-    rd.size = data->size();
-    rd.offset = 0;
+    PngSource source(data->getPtr(), data->size());
+    loadPng(source, "from binary data", xsink);
+}
 
-    surface = cairo_image_surface_create_from_png_stream(pngReadCallback, &rd);
-    cairo_status_t status = cairo_surface_status(surface);
-    if (status != CAIRO_STATUS_SUCCESS) {
-        xsink->raiseException("CAIRO-ERROR", "failed to load PNG from binary data: %s",
-            cairo_status_to_string(status));
-        if (surface) {
-            cairo_surface_destroy(surface);
-            surface = nullptr;
-        }
+void QoreCairoSurface::loadPng(PngSource& source, const char* desc, ExceptionSink* xsink) {
+    int64 width, height;
+    int pixel_size;
+    if (source.readHeader(width, height, pixel_size)) {
+        xsink->raiseException("CAIRO-ERROR", "failed to load PNG %s: the data is not a PNG image", desc);
         return;
     }
-    surface_width = cairo_image_surface_get_width(surface);
-    surface_height = cairo_image_surface_get_height(surface);
+    if (cairo_check_image_size(width, height, xsink)) {
+        return;
+    }
+    // cairo keeps the PNG data together with the image
+    CairoReservation memory;
+    if (memory.reserve(static_cast<double>(width) * height * pixel_size + static_cast<double>(source.getSize()),
+        "the image", xsink)) {
+        return;
+    }
+    surface = cairo_image_surface_create_from_png_stream(PngSource::read, &source);
+    cairo_status_t status = cairo_surface_status(surface);
+    if (status != CAIRO_STATUS_SUCCESS) {
+        xsink->raiseException("CAIRO-ERROR", "failed to load PNG %s: %s", desc, cairo_status_to_string(status));
+    } else if (!memory.attach(surface, xsink)) {
+        surface_width = cairo_image_surface_get_width(surface);
+        surface_height = cairo_image_surface_get_height(surface);
+        return;
+    }
+    cairo_surface_destroy(surface);
+    surface = nullptr;
+}
+
+void QoreCairoSurface::initVector(cairo_surface_t* new_surface, CairoOutput* new_output, ExceptionSink* xsink) {
+    surface = new_surface;
+    // an error surface takes no data, and never writes to the output
+    if (new_output && !CairoOutput::attach(new_output, surface, xsink)) {
+        output = new_output;
+    }
+    if (*xsink) {
+        return;
+    }
+    limitPage(xsink);
+}
+
+void QoreCairoSurface::limitPage(ExceptionSink* xsink) {
+    checkStatus(xsink);
+    if (*xsink) {
+        return;
+    }
+    CairoSurfaceInfo* info = CairoSurfaceInfo::get(surface, xsink);
+    if (info) {
+        info->width = surface_width;
+        info->height = surface_height;
+        cairo_limit_fallback(surface, *info);
+        checkStatus(xsink);
+    }
+}
+
+int QoreCairoSurface::reserveImage(CairoReservation& memory, ExceptionSink* xsink) const {
+    if (type != CST_RECORDING) {
+        // an image with one bit for each pixel is copied to one with a byte for each
+        return cairo_image_surface_get_format(surface) == CAIRO_FORMAT_A1
+            ? memory.reserve(surface_width * surface_height, "a copy of the image", xsink) : 0;
+    }
+    cairo_rectangle_t extents;
+    if (!cairo_recording_surface_get_extents(surface, &extents)) {
+        // cairo raises an error for a surface without a size
+        return 0;
+    }
+    if (!(fabs(extents.width) <= CairoMaxSide) || !(fabs(extents.height) <= CairoMaxSide)) {
+        xsink->raiseException("CAIRO-LIMIT-ERROR", "an image can have up to " QLLD " pixels on each side, not %g x %g",
+            +CairoMaxSide, extents.width, extents.height);
+        return -1;
+    }
+    int64 width = static_cast<int64>(ceil(fabs(extents.width))) + 1;
+    int64 height = static_cast<int64>(ceil(fabs(extents.height))) + 1;
+    if (width * height > CairoMaxPixels) {
+        return cairo_check_image_size(width, height, xsink);
+    }
+    // the image itself, and those of the recordings in the recording
+    CairoSurfaceInfo* info = CairoSurfaceInfo::get(surface, xsink);
+    if (!info || info->checkText(1, xsink)) {
+        return -1;
+    }
+    return memory.reserve(static_cast<double>(width) * height * 4 * info->getLevels(), "the image", xsink);
 }
 
 #ifdef HAVE_CAIRO_PDF
 // PDF surface to file
 QoreCairoSurface::QoreCairoSurface(const std::string& path, double width, double height,
         PdfTag, ExceptionSink* xsink) : type(CST_PDF), surface_width(width), surface_height(height) {
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "surface dimensions must be positive (%.2f x %.2f)", width, height);
+    if (cairo_check_page_size(width, height, xsink)) {
         return;
     }
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
@@ -160,19 +226,18 @@ QoreCairoSurface::QoreCairoSurface(const std::string& path, double width, double
     if (qore_check_cancel(xsink, "PDF surface create")) {
         return;
     }
-    surface = cairo_pdf_surface_create(path.c_str(), width, height);
-    checkStatus(xsink);
+    initVector(cairo_pdf_surface_create(path.c_str(), width, height), nullptr, xsink);
 }
 
 // PDF surface to memory
 QoreCairoSurface::QoreCairoSurface(double width, double height, PdfTag, ExceptionSink* xsink)
         : type(CST_PDF_STREAM), surface_width(width), surface_height(height) {
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "surface dimensions must be positive (%.2f x %.2f)", width, height);
+    if (cairo_check_page_size(width, height, xsink)) {
         return;
     }
-    surface = cairo_pdf_surface_create_for_stream(writeCallback, &stream_data, width, height);
-    checkStatus(xsink);
+    std::unique_ptr<CairoOutput> out(new CairoOutput);
+    cairo_surface_t* s = cairo_pdf_surface_create_for_stream(CairoOutput::write, out.get(), width, height);
+    initVector(s, out.release(), xsink);
 }
 #endif
 
@@ -180,6 +245,11 @@ QoreCairoSurface::QoreCairoSurface(double width, double height, PdfTag, Exceptio
 QoreCairoSurface::QoreCairoSurface(double x, double y, double width, double height, bool has_extents,
         ExceptionSink* xsink) : type(CST_RECORDING) {
     if (has_extents) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) || !std::isfinite(height)) {
+            xsink->raiseException("CAIRO-ERROR", "the extents of a recording must be numbers (%g, %g, %g x %g)", x, y,
+                width, height);
+            return;
+        }
         cairo_rectangle_t extents = {x, y, width, height};
         surface = cairo_recording_surface_create(CAIRO_CONTENT_COLOR_ALPHA, &extents);
         surface_width = width;
@@ -203,6 +273,7 @@ void QoreCairoSurface::finish(ExceptionSink* xsink) {
         return;
     }
     cairo_surface_finish(surface);
+    CairoSurfaceInfo::clear(surface);
     checkStatus(xsink);
 }
 
@@ -231,6 +302,10 @@ void QoreCairoSurface::writeToPng(const std::string& path, ExceptionSink* xsink)
     if (qore_check_cancel(xsink, "PNG file write")) {
         return;
     }
+    CairoReservation memory;
+    if (reserveImage(memory, xsink)) {
+        return;
+    }
     cairo_status_t status = cairo_surface_write_to_png(surface, path.c_str());
     if (status != CAIRO_STATUS_SUCCESS) {
         xsink->raiseException("CAIRO-ERROR", "failed to write PNG to '%s': %s",
@@ -248,19 +323,21 @@ BinaryNode* QoreCairoSurface::writeToPngData(ExceptionSink* xsink) {
         return nullptr;
     }
 
-    PngWriteData pwd;
-    cairo_status_t status = cairo_surface_write_to_png_stream(surface, pngWriteCallback, &pwd);
+    CairoReservation memory;
+    if (reserveImage(memory, xsink)) {
+        return nullptr;
+    }
+    CairoOutput out;
+    cairo_status_t status = cairo_surface_write_to_png_stream(surface, CairoOutput::write, &out);
+    if (out.check(xsink)) {
+        return nullptr;
+    }
     if (status != CAIRO_STATUS_SUCCESS) {
         xsink->raiseException("CAIRO-ERROR", "failed to write PNG to memory: %s",
             cairo_status_to_string(status));
         return nullptr;
     }
-
-    BinaryNode* rv = new BinaryNode;
-    if (!pwd.data.empty()) {
-        rv->append(pwd.data.data(), pwd.data.size());
-    }
-    return rv;
+    return out.get();
 }
 
 BinaryNode* QoreCairoSurface::getData(ExceptionSink* xsink) {
@@ -276,11 +353,10 @@ BinaryNode* QoreCairoSurface::getData(ExceptionSink* xsink) {
     // Flush to ensure all data is written to the stream
     cairo_surface_flush(surface);
 
-    BinaryNode* rv = new BinaryNode;
-    if (!stream_data.empty()) {
-        rv->append(stream_data.data(), stream_data.size());
+    if (output->check(xsink)) {
+        return nullptr;
     }
-    return rv;
+    return output->get();
 }
 
 int QoreCairoSurface::getWidth(ExceptionSink* xsink) {
@@ -415,10 +491,13 @@ void QoreCairoSurface::setPsSize(double width, double height, ExceptionSink* xsi
         xsink->raiseException("CAIRO-ERROR", "setPsSize is only available for PostScript surfaces");
         return;
     }
+    if (cairo_check_page_size(width, height, xsink)) {
+        return;
+    }
     cairo_ps_surface_set_size(surface, width, height);
     surface_width = width;
     surface_height = height;
-    checkStatus(xsink);
+    limitPage(xsink);
 }
 
 #ifdef HAVE_CAIRO_PDF
@@ -431,14 +510,13 @@ void QoreCairoSurface::setPdfSize(double width, double height, ExceptionSink* xs
         xsink->raiseException("CAIRO-ERROR", "setPdfSize is only available for PDF surfaces");
         return;
     }
-    if (width <= 0 || height <= 0) {
-        xsink->raiseException("CAIRO-ERROR", "PDF page dimensions must be positive (%.2f x %.2f)", width, height);
+    if (cairo_check_page_size(width, height, xsink)) {
         return;
     }
     cairo_pdf_surface_set_size(surface, width, height);
     surface_width = width;
     surface_height = height;
-    checkStatus(xsink);
+    limitPage(xsink);
 }
 
 bool QoreCairoSurface::isPdfAvailable() {
@@ -460,37 +538,18 @@ void QoreCairoSurface::showPage(ExceptionSink* xsink) {
         return;
     }
     cairo_surface_show_page(surface);
+    if (type != CST_RECORDING) {
+        CairoSurfaceInfo::nextPage(surface);
+    }
     checkStatus(xsink);
 }
 
-cairo_status_t QoreCairoSurface::writeCallback(void* closure, const unsigned char* data, unsigned int length) {
-    auto* vec = static_cast<std::vector<unsigned char>*>(closure);
-    vec->insert(vec->end(), data, data + length);
-    return CAIRO_STATUS_SUCCESS;
-}
-
 void QoreCairoSurface::checkStatus(ExceptionSink* xsink) const {
-    if (!surface) {
+    if (!surface || (output && output->check(xsink))) {
         return;
     }
     cairo_status_t status = cairo_surface_status(surface);
     if (status != CAIRO_STATUS_SUCCESS) {
         xsink->raiseException("CAIRO-ERROR", "surface error: %s", cairo_status_to_string(status));
     }
-}
-
-cairo_status_t QoreCairoSurface::pngReadCallback(void* closure, unsigned char* data, unsigned int length) {
-    auto* rd = static_cast<PngReadData*>(closure);
-    if (rd->offset + length > rd->size) {
-        return CAIRO_STATUS_READ_ERROR;
-    }
-    memcpy(data, rd->data + rd->offset, length);
-    rd->offset += length;
-    return CAIRO_STATUS_SUCCESS;
-}
-
-cairo_status_t QoreCairoSurface::pngWriteCallback(void* closure, const unsigned char* data, unsigned int length) {
-    auto* pwd = static_cast<PngWriteData*>(closure);
-    pwd->data.insert(pwd->data.end(), data, data + length);
-    return CAIRO_STATUS_SUCCESS;
 }

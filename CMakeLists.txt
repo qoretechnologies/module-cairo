@@ -77,7 +77,10 @@ set(QPP_SRC
 set(CPP_SRC
     src/cairo-module.cpp
     src/CairoSurface.cpp
+    src/CairoMemory.cpp
+    src/CairoPng.cpp
     src/CairoContext.cpp
+    src/CairoDrawing.cpp
     src/CairoPattern.cpp
     src/CairoSvgReader.cpp
 )
@@ -102,6 +105,7 @@ set(QORE_DOX_TMPL_SRC
     docs/guide-cairodeps.dox.tmpl
     docs/guide-cairofeatures.dox.tmpl
     docs/guide-cairohashdecls.dox.tmpl
+    docs/guide-cairolimits.dox.tmpl
     docs/guide-cairopackages.dox.tmpl
     docs/guide-cairoreleasenotes.dox.tmpl
 )

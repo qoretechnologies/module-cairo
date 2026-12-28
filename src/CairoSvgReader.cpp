@@ -30,9 +30,18 @@
 
 #ifdef HAVE_RSVG
 
+// the memory that librsvg needs depends on the document, and is not limited
+static int check_caller(ExceptionSink* xsink) {
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::All);
+    if (!smh) {
+        return 0;
+    }
+    xsink->raiseException("CAIRO-LIMIT-ERROR", "SVG documents cannot be used if a sandbox governs the calling code");
+    return -1;
+}
+
 QoreCairoSvgReader::QoreCairoSvgReader(const std::string& path, ExceptionSink* xsink) {
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    if (smh && !smh->checkFilesystemAccess(path.c_str(), QSEC_READ, xsink)) {
+    if (check_caller(xsink)) {
         return;
     }
     if (qore_check_cancel(xsink, "SVG file load")) {
@@ -79,6 +88,9 @@ QoreCairoSvgReader::QoreCairoSvgReader(const std::string& path, ExceptionSink* x
 }
 
 QoreCairoSvgReader::QoreCairoSvgReader(const BinaryNode* data, ExceptionSink* xsink) {
+    if (check_caller(xsink)) {
+        return;
+    }
     GError* error = nullptr;
     GInputStream* stream = g_memory_input_stream_new_from_data(data->getPtr(), data->size(), nullptr);
     handle = rsvg_handle_new_from_stream_sync(stream, nullptr, RSVG_HANDLE_FLAGS_NONE, nullptr, &error);
@@ -171,6 +183,9 @@ void QoreCairoSvgReader::renderTo(QoreCairoContext* ctx, ExceptionSink* xsink) {
         xsink->raiseException("CAIRO-ERROR", "SVG handle is not initialized");
         return;
     }
+    if (check_caller(xsink) || ctx->change(xsink)) {
+        return;
+    }
 
     RsvgRectangle viewport = {0, 0, width, height};
     GError* error = nullptr;
@@ -187,6 +202,9 @@ void QoreCairoSvgReader::renderTo(QoreCairoContext* ctx, ExceptionSink* xsink) {
 QoreHashNode* QoreCairoSvgReader::getInkRect(ExceptionSink* xsink) {
     if (!handle) {
         xsink->raiseException("CAIRO-ERROR", "SVG handle is not initialized");
+        return nullptr;
+    }
+    if (check_caller(xsink)) {
         return nullptr;
     }
 

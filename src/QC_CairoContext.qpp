@@ -362,6 +362,8 @@ nothing CairoContext::setAntialias(string aa) [flags=NAMED_ARGS] {
 //! Pushes a temporary drawing group
 /** Redirects all drawing to an intermediate surface (a group). Call popGroupToSource() to use
     the group as a source pattern.
+
+    @throw SANDBOX-MEMORY-LIMIT the memory limit of the sandbox that governs the calling code does not allow it
 */
 nothing CairoContext::pushGroup() {
     ctx->pushGroup(xsink);

@@ -63,6 +63,13 @@ class CairoSandboxTest inherits QUnit::Test {
         });
         assertTrue(is_file(svg), "CairoSurface::createSvg() writes the file in a system-policy capability");
 
+        string ps = dir + DirSep + "image.ps";
+        check(p, "CairoSurface::createPs()", sub () {
+            CairoSurface s = CairoSurface::createPs(ps, 20, 10);
+            s.finish();
+        });
+        assertTrue(is_file(ps), "CairoSurface::createPs() writes the file in a system-policy capability");
+
         check(p, "CairoSurface::writeToPng()", sub () {
             CairoSurface s = CairoSurface::createImage(20, 10);
             s.writeToPng(png);
