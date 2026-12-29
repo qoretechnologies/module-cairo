@@ -651,8 +651,8 @@ class SvgChildTest inherits QUnit::Test {
             date start = now_us();
             string result = governed(c);
             # on a busy host, the program can reach the limit for the whole time before it gets 10 seconds of CPU time
-            assertRegex("^" + Limit + ": the SVG document (cannot be used: it needs more than 10|was not finished within "
-                "30) seconds$", result);
+            assertRegex("^" + Limit + ": the SVG document (cannot be used: it needs more than 10|was not finished "
+                "within 30) seconds$", result);
             assertGe(result =~ /within/ ? 30 : 5, (now_us() - start).durationSeconds());
         });
         # the limit of the sandbox ends it earlier

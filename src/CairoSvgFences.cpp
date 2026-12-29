@@ -81,7 +81,7 @@ struct __attribute__((packed)) PathBeneathAttr {
 //! The system calls that fail: a document needs none of them
 /** Those with a number are missing in the headers of older systems; their numbers are the same on both architectures.
 */
-const uint32_t refused_calls[] = {
+constexpr uint32_t refused_calls[] = {
     // sockets
     __NR_socket, __NR_socketpair, __NR_connect,
     // other programs and processes
@@ -98,12 +98,28 @@ const uint32_t refused_calls[] = {
     // what the processes of a user share
     __NR_shmget, __NR_shmat, __NR_shmctl, __NR_msgget, __NR_msgsnd, __NR_msgrcv, __NR_msgctl, __NR_semget, __NR_semop,
     __NR_semtimedop, __NR_semctl, __NR_mq_open, __NR_mq_unlink, __NR_add_key, __NR_request_key, __NR_keyctl,
+    // programs in the kernel, what it measures, and page faults that a process handles itself
+    __NR_bpf, __NR_perf_event_open, __NR_userfaultfd,
     // the requests of io_uring do not pass this filter
     425 /* io_uring_setup */,
 #ifdef __x86_64__
     __NR_fork, __NR_vfork, __NR_chmod, __NR_chown, __NR_lchown, __NR_utime, __NR_utimes, __NR_futimesat,
 #endif
 };
+
+#ifdef __x86_64__
+constexpr bool refuses(uint32_t wanted) {
+    for (uint32_t call : refused_calls) {
+        if (call == wanted) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// not tried when the program starts: if it was not refused, the new process would run on the stack of this one
+static_assert(refuses(__NR_vfork), "vfork() must be refused");
+#endif
 
 //! It fails as if the kernel did not have it, as its arguments cannot be seen here; clone() is used instead
 constexpr uint32_t SysClone3 = 435;
@@ -199,6 +215,11 @@ bool test_commands() {
 bool test_calls() {
     // the arguments do nothing if a call is not refused
     for (uint32_t call : refused_calls) {
+#ifdef __x86_64__
+        if (call == __NR_vfork) {
+            continue;
+        }
+#endif
         if (!no_process(syscall(call, -1L, -1L, -1L, -1L, -1L, -1L), EPERM)) {
             return false;
         }
@@ -215,9 +236,11 @@ bool test_calls() {
         && failed(truncate(path, 0), EPERM) && failed(setpriority(PRIO_PROCESS, getppid(), 20), EPERM)
         && failed(sched_setaffinity(getppid(), 0, nullptr), EPERM) && failed(shmget(IPC_PRIVATE, 0, 0), EPERM)
         && failed(socket(AF_INET, SOCK_STREAM, 0), EPERM) && failed(connect(-1, nullptr, 0), EPERM)
+        && failed(syscall(__NR_perf_event_open, nullptr, 0, -1, -1, 0L), EPERM)
+        && failed(syscall(__NR_userfaultfd, -1), EPERM)
         && failed(execve(path, none, none), EPERM) && failed(kill(getppid(), 0), EPERM)
 #ifdef __x86_64__
-        && no_process(syscall(__NR_fork), EPERM) && no_process(syscall(__NR_vfork), EPERM)
+        && no_process(syscall(__NR_fork), EPERM)
 #endif
         && no_process(syscall(__NR_clone, SIGCHLD, 0, 0, 0, 0), EPERM)
         && no_process(syscall(SysClone3, nullptr, 0), ENOSYS)
