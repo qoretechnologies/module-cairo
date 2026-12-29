@@ -1005,19 +1005,21 @@ class LimitsTest inherits QUnit::Test {
         f.close();
         CairoSvgReader reader(binary(doc));
         CairoSurface s = image(10, 10);
+        # svg-child.qtest has the rows for documents that a sandbox uses
         hash<string, code> calls = {
             "data": sub () { new CairoSvgReader(binary(doc)); },
-            "file": sub () { new CairoSvgReader(path); },
             "renderTo": sub () { reader.renderTo(new CairoContext(s)); },
             "getInkRect": sub () { auto x = reader.getInkRect(); },
         };
         foreach hash<auto> i in (calls.pairIterator()) {
             binary before = s.writeToPngData();
+            # the program for the document needs more than this
             assertEq(Limit, limited(64 * MiB, i.value), i.key);
             assertEq(before, s.writeToPngData(), i.key);
             assertEq("ok", run(i.value), i.key);
             assertEq(i.key != "renderTo", before == s.writeToPngData(), i.key);
         }
+        assertEq("ok", run(sub () { new CairoSvgReader(path); }));
         assertEq((9.0, 9.0), (reader.getWidth(), reader.getHeight()));
 
         # an image that a recording refers to is changed by a document

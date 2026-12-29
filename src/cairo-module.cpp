@@ -29,6 +29,7 @@
 #include "QC_CairoContext.h"
 #include "QC_CairoPattern.h"
 #include "QC_CairoSvgReader.h"
+#include "CairoSvgChild.h"
 
 #include <cairo.h>
 
@@ -72,6 +73,10 @@ static void cairo_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     hashdeclCairoFontExtents = init_hashdecl_CairoFontExtents(CairoNs);
     hashdeclCairoPoint = init_hashdecl_CairoPoint(CairoNs);
     hashdeclCairoPathExtents = init_hashdecl_CairoPathExtents(CairoNs);
+
+#ifdef QORE_CAIRO_SVG_CHILD
+    CairoSvgChild::init();
+#endif
 
     CairoNs.addSystemClass(initCairoSurfaceClass(CairoNs));
     CairoNs.addSystemClass(initCairoPatternClass(CairoNs));

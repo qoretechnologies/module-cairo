@@ -28,6 +28,8 @@
 
 #include <qore/Qore.h>
 
+#include "CairoSvgChild.h"
+
 #ifdef HAVE_RSVG
 #include <librsvg/rsvg.h>
 #endif
@@ -57,8 +59,33 @@ public:
 
 private:
 #ifdef HAVE_RSVG
+    //! Not set if the document was read under a sandbox: librsvg only gets it in a process of its own then
     RsvgHandle* handle = nullptr;
 #endif
+#ifdef QORE_CAIRO_SVG_CHILD
+    //! The document, for a call under a sandbox; not set if it was read from a file without one
+    SimpleRefHolder<BinaryNode> document;
+
+    //! Reads a file; returns -1 if an exception was raised
+    DLLLOCAL int readFile(const std::string& path, ExceptionSink* xsink);
+
+    //! Reads the size of the document
+    DLLLOCAL void load(ExceptionSink* xsink);
+
+    //! Draws the document in a process of its own
+    DLLLOCAL void drawDocument(QoreCairoContext* ctx, ExceptionSink* xsink) const;
+#endif
+#ifdef HAVE_RSVG
+    //! Set if the constructor has read the document
+    bool loaded = false;
+
+    //! Returns true if the calling code uses the document in a process of its own, and raises an exception if it cannot
+    DLLLOCAL bool useChild(ExceptionSink* xsink) const;
+
+    //! Reads the size from the handle
+    DLLLOCAL void readSize();
+#endif
+
     double width = 0;
     double height = 0;
 };

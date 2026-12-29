@@ -43,7 +43,8 @@ qclass CairoSvgReader [arg=QoreCairoSvgReader* reader; ns=Qore::Cairo];
 
     @throw CAIRO-ERROR if the SVG cannot be loaded
     @throw MISSING-FEATURE-ERROR if librsvg is not available
-    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code; see @ref cairolimitssvg
+    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code, and the document needs more than is possible; see
+    @ref cairolimitssvg
 */
 CairoSvgReader::constructor(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ReferenceHolder<QoreCairoSvgReader> holder(new QoreCairoSvgReader(path->c_str(), xsink), xsink);
@@ -58,7 +59,8 @@ CairoSvgReader::constructor(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
 
     @throw CAIRO-ERROR if the SVG cannot be loaded
     @throw MISSING-FEATURE-ERROR if librsvg is not available
-    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code; see @ref cairolimitssvg
+    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code, and the document needs more than is possible; see
+    @ref cairolimitssvg
 */
 CairoSvgReader::constructor(binary data) [flags=NAMED_ARGS] {
     if (!data || data->size() == 0) {
@@ -96,7 +98,8 @@ hash<auto> CairoSvgReader::getDimensions() {
 //! Renders the SVG onto a Cairo context
 /** @param ctx the target drawing context
 
-    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code; see @ref cairolimitssvg
+    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code, and the document needs more than is possible; see
+    @ref cairolimitssvg
 */
 nothing CairoSvgReader::renderTo(CairoContext[QoreCairoContext] ctx) [flags=NAMED_ARGS] {
     reader->renderTo(*ctx, xsink);
@@ -112,7 +115,8 @@ nothing CairoSvgReader::renderTo(CairoContext[QoreCairoContext] ctx) [flags=NAME
 
     @throw CAIRO-ERROR if the ink geometry cannot be computed
     @throw MISSING-FEATURE-ERROR if librsvg is not available
-    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code; see @ref cairolimitssvg
+    @throw CAIRO-LIMIT-ERROR a sandbox governs the calling code, and the document needs more than is possible; see
+    @ref cairolimitssvg
 */
 hash<CairoPathExtents> CairoSvgReader::getInkRect() {
     return reader->getInkRect(xsink);
