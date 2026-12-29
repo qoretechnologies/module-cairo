@@ -25,6 +25,7 @@
 */
 
 #include "CairoSvgReader.h"
+#include "CairoSvgSize.h"
 #include "CairoContext.h"
 #include "CairoSurface.h"
 #include "cairo-module.h"
@@ -79,30 +80,7 @@ bool QoreCairoSvgReader::useChild(ExceptionSink* xsink) const {
 }
 
 void QoreCairoSvgReader::readSize() {
-    // Get intrinsic dimensions
-    gboolean has_width, has_height;
-    RsvgLength rsvg_width, rsvg_height;
-    rsvg_handle_get_intrinsic_dimensions(handle, &has_width, &rsvg_width, &has_height, &rsvg_height,
-        nullptr, nullptr);
-
-    if (has_width) {
-        width = rsvg_width.length;
-    }
-    if (has_height) {
-        height = rsvg_height.length;
-    }
-
-    // If no intrinsic dimensions, try viewport
-    if (width == 0 || height == 0) {
-        gdouble out_width, out_height;
-        rsvg_handle_get_intrinsic_size_in_pixels(handle, &out_width, &out_height);
-        if (width == 0) {
-            width = out_width;
-        }
-        if (height == 0) {
-            height = out_height;
-        }
-    }
+    cairo_svg_get_size(handle, width, height);
     loaded = true;
 }
 

@@ -7,6 +7,8 @@
     @section cairo_1_1 cairo Module Version 1.1.0
     - SVG documents can be used if a sandbox governs the calling code, with limits for time, memory and files, on
       Linux with Landlock; see @ref cairolimitssvg
+    - the size of an SVG document is right in every unit, such as \c mm, \c in or \c \%, with 96 pixels in an inch, and
+      for a document that has only a view box; before, the number was used without its unit
 
     @section cairo_1_0_1 cairo Module Version 1.0.1
     - the module reports its version

@@ -35,6 +35,7 @@
 #include "CairoSvgFences.h"
 #include "CairoSvgMemory.h"
 #include "CairoSvgProtocol.h"
+#include "CairoSvgSize.h"
 
 #include <cairo.h>
 #include <fontconfig/fontconfig.h>
@@ -206,29 +207,6 @@ bool check_request(const CairoSvgRequest& r) {
         && std::all_of(r.matrix, r.matrix + 6, [](double v) { return std::isfinite(v); });
 }
 
-//! Returns the size of a document as the module does without this program
-void get_size(RsvgHandle* handle, double* values) {
-    gboolean has_width, has_height;
-    RsvgLength width, height;
-    rsvg_handle_get_intrinsic_dimensions(handle, &has_width, &width, &has_height, &height, nullptr, nullptr);
-    if (has_width) {
-        values[0] = width.length;
-    }
-    if (has_height) {
-        values[1] = height.length;
-    }
-    if (values[0] == 0 || values[1] == 0) {
-        gdouble w = 0, h = 0;
-        rsvg_handle_get_intrinsic_size_in_pixels(handle, &w, &h);
-        if (values[0] == 0) {
-            values[0] = w;
-        }
-        if (values[1] == 0) {
-            values[1] = h;
-        }
-    }
-}
-
 int draw(RsvgHandle* handle, const CairoSvgRequest& request) {
     cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, request.image_width,
         request.image_height);
@@ -300,13 +278,13 @@ int run() {
     if (!handle) {
         return answer(CSS_DOCUMENT);
     }
+    double values[4] = {};
+    // this also sets the resolution, which the lengths inside of the document depend on
+    cairo_svg_get_size(handle, values[0], values[1]);
     if (request.operation == CSO_DRAW) {
         return draw(handle, request);
     }
-    double values[4] = {};
-    if (request.operation == CSO_SIZE) {
-        get_size(handle, values);
-    } else {
+    if (request.operation == CSO_INK) {
         RsvgRectangle viewport = {0, 0, request.document_width, request.document_height};
         RsvgRectangle ink = {0, 0, 0, 0};
         RsvgRectangle logical = {0, 0, 0, 0};

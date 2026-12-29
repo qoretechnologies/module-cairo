@@ -76,6 +76,9 @@ class SvgChildTest inherits QUnit::Test {
                 rethrow;
             }
         }
+        if (CairoSvgReader::isAvailable()) {
+            addTestCase("units", \testUnits());
+        }
         if (!fences) {
             addTestCase("other systems", \testOther());
         } else {
@@ -490,6 +493,74 @@ class SvgChildTest inherits QUnit::Test {
             err = ex.err;
         }
         assertRegex("ILLEGAL|INVALID|DENIED|PARSE", err);
+    }
+
+    #! the size of a document in each unit, with 96 pixels in an inch
+    private testUnits() {
+        hash<string, list<float>> sizes = {
+            "width=\"40\" height=\"30\"": (40.0, 30.0),
+            "width=\"40px\" height=\"30px\"": (40.0, 30.0),
+            "width=\"1in\" height=\"2in\"": (96.0, 192.0),
+            "width=\"2.54cm\" height=\"5.08cm\"": (96.0, 192.0),
+            "width=\"25.4mm\" height=\"50.8mm\"": (96.0, 192.0),
+            "width=\"36pt\" height=\"72pt\"": (48.0, 96.0),
+            "width=\"3pc\" height=\"6pc\"": (48.0, 96.0),
+            "width=\"2em\" height=\"3em\" font-size=\"20\"": (40.0, 60.0),
+            "width=\"2ex\" height=\"3ex\" font-size=\"20\"": (20.0, 30.0),
+            # a percentage of the view box
+            "width=\"50%\" height=\"25%\" viewBox=\"0 0 200 100\"": (100.0, 25.0),
+            "width=\"50%\" height=\"50%\"": (150.0, 75.0),
+            "width=\"0\" height=\"50%\"": (0.0, 75.0),
+            # each other unit beside a percentage
+            "width=\"1in\" height=\"50%\"": (96.0, 75.0),
+            "width=\"2.54cm\" height=\"50%\"": (96.0, 75.0),
+            "width=\"25.4mm\" height=\"50%\"": (96.0, 75.0),
+            "width=\"36pt\" height=\"50%\"": (48.0, 75.0),
+            "width=\"3pc\" height=\"50%\"": (48.0, 75.0),
+            "width=\"40\" height=\"50%\"": (40.0, 75.0),
+            "width=\"2em\" height=\"50%\"": (24.0, 75.0),
+            "width=\"2ex\" height=\"50%\"": (12.0, 75.0),
+            # no size
+            "": (300.0, 150.0),
+            "viewBox=\"0 0 200 100\"": (200.0, 100.0),
+            "viewBox=\"0 0 0 100\"": (300.0, 150.0),
+            "width=\"40\" viewBox=\"0 0 200 100\"": (40.0, 20.0),
+            "height=\"30\" viewBox=\"0 0 200 100\"": (60.0, 30.0),
+            "height=\"30\"": (300.0, 30.0),
+        };
+        foreach hash<auto> i in (sizes.pairIterator()) {
+            binary doc = binary("<svg xmlns=\"http://www.w3.org/2000/svg\" " + i.key + "/>");
+            list<auto> got;
+            code c = sub () {
+                CairoSvgReader r(doc);
+                got = (r.getWidth(), r.getHeight());
+            };
+            c();
+            check(i.value, got, i.key);
+            if (fences) {
+                remove got;
+                assertEq("ok", governed(c), i.key);
+                check(i.value, got, i.key);
+            }
+        }
+
+        # lengths in the document have the same resolution: this fills it
+        binary doc = binary("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0.5in\" height=\"0.25in\">"
+            "<rect width=\"0.5in\" height=\"0.25in\"/></svg>");
+        hash<CairoPathExtents> rect;
+        code c = sub () { rect = new CairoSvgReader(doc).getInkRect(); };
+        c();
+        check((48.0, 24.0), (rect.x2, rect.y2), "ink");
+        if (fences) {
+            rect = <CairoPathExtents>{};
+            assertEq("ok", governed(c));
+            check((48.0, 24.0), (rect.x2, rect.y2), "ink");
+        }
+    }
+
+    #! compares two sizes, which can differ by rounding
+    private check(list<auto> expected, list<auto> got, string label) {
+        assertEq(expected, (map round(1000.0 * $1) / 1000.0, got), label);
     }
 
     private testSizes() {

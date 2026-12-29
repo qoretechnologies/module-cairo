@@ -75,21 +75,25 @@ CairoSvgReader::constructor(binary data) [flags=NAMED_ARGS] {
 }
 
 //! Returns the SVG width
-/** @return the intrinsic width of the SVG
+/** @return the intrinsic width of the SVG in pixels, see getDimensions()
 */
 float CairoSvgReader::getWidth() {
     return reader->getWidth(xsink);
 }
 
 //! Returns the SVG height
-/** @return the intrinsic height of the SVG
+/** @return the intrinsic height of the SVG in pixels, see getDimensions()
 */
 float CairoSvgReader::getHeight() {
     return reader->getHeight(xsink);
 }
 
 //! Returns the SVG dimensions
-/** @return a hash with width, height keys
+/** The sizes are in pixels, with 96 pixels in an inch as in CSS; the document can have them in any unit.  A percentage,
+    or no size, refers to the view box of the document, and without one to 300 x 150 pixels.  If only one side has a
+    size, the other one follows from the proportions of the view box.
+
+    @return a hash with width, height keys
 */
 hash<auto> CairoSvgReader::getDimensions() {
     return reader->getDimensions(xsink);
