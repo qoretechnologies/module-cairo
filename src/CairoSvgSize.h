@@ -58,23 +58,13 @@ inline double cairo_svg_get_pixels(const RsvgLength& length, double whole) {
     }
 }
 
-//! Sets the resolution of a document, and returns its size in pixels
-/** The module and the program qore-cairo-svg both use this function, so a document has the same size in both.
-
-    A percentage, or no size, which librsvg reports as 100%, refers to the view box, and without one to 300 x 150
-    pixels, as in CSS.  If only one side has a size, the other one follows from the proportions of the view box.
-*/
-inline void cairo_svg_get_size(RsvgHandle* handle, double& width, double& height) {
-    rsvg_handle_set_dpi(handle, CairoSvgDpi);
-    gdouble w = 0, h = 0;
-    if (rsvg_handle_get_intrinsic_size_in_pixels(handle, &w, &h)) {
-        width = w;
-        height = h;
-        return;
-    }
+//! Returns the size of a document that librsvg cannot calculate
+inline void cairo_svg_get_relative_size(RsvgHandle* handle, double& width, double& height) {
     gboolean has_width, has_height, has_box;
-    RsvgLength rw, rh;
-    RsvgRectangle box;
+    // librsvg before 2.54 does not set a length that the document does not have
+    RsvgLength rw = {1, RSVG_UNIT_PERCENT};
+    RsvgLength rh = {1, RSVG_UNIT_PERCENT};
+    RsvgRectangle box = {0, 0, 0, 0};
     rsvg_handle_get_intrinsic_dimensions(handle, &has_width, &rw, &has_height, &rh, &has_box, &box);
     const bool valid_box = has_box && box.width > 0 && box.height > 0;
     if (!valid_box) {
@@ -84,13 +74,28 @@ inline void cairo_svg_get_size(RsvgHandle* handle, double& width, double& height
     width = cairo_svg_get_pixels(rw, box.width);
     height = cairo_svg_get_pixels(rh, box.height);
     if (valid_box) {
-        const bool any_width = rw.unit == RSVG_UNIT_PERCENT && rw.length == 1;
-        const bool any_height = rh.unit == RSVG_UNIT_PERCENT && rh.length == 1;
-        if (any_width && !any_height) {
+        const bool relative_width = rw.unit == RSVG_UNIT_PERCENT;
+        const bool relative_height = rh.unit == RSVG_UNIT_PERCENT;
+        if (relative_width && rw.length == 1 && !relative_height) {
             width = height * box.width / box.height;
-        } else if (any_height && !any_width) {
+        } else if (relative_height && rh.length == 1 && !relative_width) {
             height = width * box.height / box.width;
         }
+    }
+}
+
+//! Sets the resolution of a document, and returns its size in pixels
+/** The module and the program qore-cairo-svg both use this function, so a document has the same size in both.
+
+    A percentage, or no size, which librsvg reports as 100%, refers to the view box, and without one to 300 x 150
+    pixels, as in CSS.  If only one side has a size, the other one follows from the proportions of the view box.
+
+    The result is a finite number: librsvg reads each number as a 32-bit float, and ignores those beyond its range.
+*/
+inline void cairo_svg_get_size(RsvgHandle* handle, double& width, double& height) {
+    rsvg_handle_set_dpi(handle, CairoSvgDpi);
+    if (!rsvg_handle_get_intrinsic_size_in_pixels(handle, &width, &height)) {
+        cairo_svg_get_relative_size(handle, width, height);
     }
 }
 
