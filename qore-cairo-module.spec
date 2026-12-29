@@ -23,6 +23,7 @@ BuildRequires: make
 BuildRequires: gcc-c++
 BuildRequires: pkgconfig(cairo)
 BuildRequires: pkgconfig(librsvg-2.0)
+BuildRequires: pkgconfig(fontconfig)
 %if 0%{?suse_version}
 BuildRequires: dejavu-fonts
 Requires: dejavu-fonts

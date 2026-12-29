@@ -78,9 +78,9 @@
 
     The memory and the time that librsvg needs for a document depend on what is in it.  If a sandbox governs the calling
     code, @ref Qore::Cairo::CairoSvgReader "CairoSvgReader" therefore reads, measures and draws a document in a process
-    of its own, which ends after each call.  This needs Linux; on other systems, these calls are refused with
-    \c CAIRO-LIMIT-ERROR if a sandbox governs the calling code.  Without a sandbox, documents are used in the process
-    of %Qore, without these limits.
+    of its own, which ends after each call.  This needs Linux with Landlock (see below); on other systems, these calls
+    are refused with \c CAIRO-LIMIT-ERROR if a sandbox governs the calling code.  Without a sandbox, documents are used
+    in the process of %Qore, without these limits.
 
     |!Limit for a document under a sandbox|!Value
     |Size of the document|16,777,216 bytes
@@ -90,6 +90,8 @@
     |The lowest memory limit of a sandbox that can use documents|128 MB
     |The image of the document|40,000,000 pixels
     |Documents at the same time|2 for each sandbox, and for the whole process the number of CPUs that it can use
+
+    If more than one sandbox governs the calling code, the document counts for each of them.
 
     A document that needs more is refused with \c CAIRO-LIMIT-ERROR.  A call also ends with the time limits of the
     sandbox, and when its thread is cancelled.
@@ -103,6 +105,18 @@
       reader as binary data.
     - If there is not enough memory for a font or another part of the document, the call is refused; the picture is not
       drawn without it.
+
+    Before the process reads the document, it gives up rights that no document needs:
+    - It can open files only for reading, and only the directories with the fonts, the libraries and \c /usr/share.  It
+      cannot look into the process of %Qore.  This is Landlock, which has been part of the Linux kernel since version
+      5.13 and can be switched off there; without it, no document is used under a sandbox.
+    - It cannot use TCP ports, where the system offers this (Linux 6.7 or later).
+    - System calls for sockets, other programs and other processes fail, where the system offers this (x86_64 and
+      aarch64).
+
+    @ref Qore::Cairo::CairoSvgReader::getSandboxFences() "CairoSvgReader::getSandboxFences()" returns which of them
+    stand on a system.  They are additional protection, not a guarantee: keep librsvg and the libraries that it uses up
+    to date.
 
     The program for this process is \c qore-cairo-svg, which is installed beside the module.  If it is missing or
     belongs to another version, documents are refused with \c CAIRO-ERROR under a sandbox.

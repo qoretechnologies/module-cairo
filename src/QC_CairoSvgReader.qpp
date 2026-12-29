@@ -129,6 +129,27 @@ hash<auto> CairoSvgReader::getMetadata() {
     return reader->getMetadata(xsink);
 }
 
+//! Returns what keeps an SVG document that is used under a sandbox from the rest of the system
+/** The program that uses such documents is started without one, and tries what it must not be able to do; see
+    @ref cairolimitssvg.  It can be used to check an installation, and gives the same with or without a sandbox.
+
+    @par Example:
+    @code{.py}
+list<string> fences = CairoSvgReader::getSandboxFences();
+    @endcode
+
+    @return a list with \c "files" and, if the system offers them, \c "network" and \c "calls"
+
+    @throw CAIRO-LIMIT-ERROR SVG documents cannot be used here if a sandbox governs the calling code
+    @throw CAIRO-ERROR the program \c qore-cairo-svg is missing or belongs to another version
+    @throw MISSING-FEATURE-ERROR if librsvg is not available
+
+    @since %cairo 1.1
+*/
+static list<string> CairoSvgReader::getSandboxFences() {
+    return QoreCairoSvgReader::getSandboxFences(xsink);
+}
+
 //! Returns whether librsvg is available
 /** @return True if librsvg was compiled in
 */

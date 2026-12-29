@@ -67,6 +67,8 @@ enum CairoSvgOperation : uint32_t {
     CSO_INK = 2,
     //! draws it
     CSO_DRAW = 3,
+    //! tries its fences, and returns those that stand; there is no document
+    CSO_FENCES = 4,
 };
 
 //! The result of a request
@@ -84,6 +86,18 @@ enum CairoSvgStatus : uint32_t {
     CSS_INCOMPLETE = 5,
     //! there is not enough memory
     CSS_MEMORY = 6,
+    //! the system does not offer CSF_FILES
+    CSS_FENCE = 7,
+};
+
+//! What the program can no longer do when it reads a document
+enum CairoSvgFence : uint32_t {
+    //! open files, except those that fonts and libraries need; nothing is read without this one
+    CSF_FILES = 1 << 0,
+    //! connect to a TCP port or listen at one
+    CSF_NETWORK = 1 << 1,
+    //! make the system calls for sockets, other programs and other processes
+    CSF_CALLS = 1 << 2,
 };
 
 struct CairoSvgRequest {
@@ -111,6 +125,9 @@ struct CairoSvgAnswer {
     double values[4];
     //! the number of bytes of the pixels, which follow
     uint64_t image_size;
+    //! the fences (CairoSvgFence)
+    uint32_t fences;
+    uint32_t unused;
 };
 
 static_assert(std::is_trivially_copyable<CairoSvgRequest>::value && std::is_trivially_copyable<CairoSvgAnswer>::value,

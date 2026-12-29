@@ -50,6 +50,10 @@ class SvgChildTest inherits QUnit::Test {
         string modules;
         #! empty if the system has no font: librsvg draws other pictures each time then
         string text = "";
+        #! what the system offers
+        *list<string> fences;
+        #! why SVG documents cannot be used under a sandbox here
+        string refusal = "";
         #! what a script is started with
         string prefix = "";
     }
@@ -60,7 +64,19 @@ class SvgChildTest inherits QUnit::Test {
         # without links, as the module finds the program beside itself
         modules = dirname(realpath(get_module_hash().cairo.filename));
 
-        if (PlatformOS != "Linux" || !CairoSvgReader::isAvailable()) {
+        try {
+            fences = CairoSvgReader::getSandboxFences();
+        } catch (hash<ExceptionInfo> ex) {
+            refusal = ex.err + ": " + ex.desc;
+            # every other error is one, and so is this one with Landlock in the kernel
+            string path = "/sys/kernel/security/lsm";
+            if (refusal !~ /^MISSING-FEATURE-ERROR|on this platform|does not offer Landlock/
+                || (refusal =~ /Landlock/ && is_readable(path)
+                && inlist("landlock", trim(ReadOnlyFile::readTextFile(path)).split(",")))) {
+                rethrow;
+            }
+        }
+        if (!fences) {
             addTestCase("other systems", \testOther());
         } else {
             binary first = draw(svg(Text));
@@ -86,6 +102,9 @@ class SvgChildTest inherits QUnit::Test {
             addTestCase("other answers", \testAnswers());
             addTestCase("no program", \testNoProgram());
             addTestCase("beside other processes", \testProcesses());
+            addTestCase("fences", \testFences());
+            addTestCase("sandboxes together", \testNested());
+            addTestCase("child processes", \testFork());
         }
         set_return_value(main());
     }
@@ -174,7 +193,9 @@ class SvgChildTest inherits QUnit::Test {
         if (!CairoSvgReader::isAvailable()) {
             assertRegex("^MISSING-FEATURE-ERROR", governed(c));
         } else {
-            assertRegex("^CAIRO-LIMIT-ERROR: .*on this platform", governed(c));
+            # no Linux, a kernel without Landlock, or a Qore library that cannot count for each sandbox
+            assertRegex("^CAIRO-LIMIT-ERROR: .*(on this platform|does not offer Landlock)", governed(c));
+            assertEq(refusal, governed(c));
             assertEq("ok", run(c));
         }
     }
@@ -533,7 +554,12 @@ class SvgChildTest inherits QUnit::Test {
         CairoSurface s = image(2000, 2000);
         code c = sub () { new CairoSvgReader(doc).renderTo(new CairoContext(s)); };
         checkLeft("CPU time", sub () {
-            assertEq(Limit + ": the SVG document cannot be used: it needs more than 10 seconds", governed(c));
+            date start = now_us();
+            string result = governed(c);
+            # on a busy host, the program can reach the limit for the whole time before it gets 10 seconds of CPU time
+            assertRegex("^" + Limit + ": the SVG document (cannot be used: it needs more than 10|was not finished within "
+                "30) seconds$", result);
+            assertGe(result =~ /within/ ? 30 : 5, (now_us() - start).durationSeconds());
         });
         # the limit of the sandbox ends it earlier
         checkLeft("time of the sandbox", sub () {
@@ -614,8 +640,11 @@ class SvgChildTest inherits QUnit::Test {
     }
 
     #! runs a script with a copy of the module that has another program; returns its output
-    private string other(*string program, string script) {
+    private string other(*string program, string script, *bool real) {
         prepare(program, script);
+        if (real) {
+            assertEq(0, system(sprintf("cp '%s/qore-cairo-svg' '%s/copy'", modules, dir)));
+        }
         string rv = backquote(sprintf("QORE_MODULE_DIR='%s/copy' LANG=C.UTF-8 %sqore "
             "--enable-debug '%s/script.qr' 2>&1", dir, prefix, dir));
         trim rv;
@@ -835,28 +864,36 @@ printf('%d\n', count() - fds);
 ";
         # the bytes of the size, the image and the version for an answer that would be right
         string version = get_module_hash().cairo.version;
-        string head = "151VSC";
         code<string(string, string, int, string)> answer = string sub (string magic, string number, int status,
                 string rest) {
             return sprintf("printf '%s\\%03o\\000\\000\\000%s%s'; %s\n", magic, status, number,
                 strmul("\\000", 24 - number.size()), rest);
         };
         string zero32 = "printf '" + strmul("\\000", 32) + "'; ";
-        string none = "printf '" + strmul("\\000", 8) + "'";
-        remove head;
+        # no image, and the fence for files
+        string none = "printf '" + strmul("\\000", 8) + "\\001" + strmul("\\000", 7) + "'";
         hash<string, list<string>> rows = {
             "right": (answer("1VSC", version, 0, zero32 + none), "^ok\\n0$"),
             "nothing": ("exit 0\n", "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "CPU time": ("kill -s XCPU $$\n", "^CAIRO-LIMIT-ERROR: .*it needs more than 10 seconds\\n0$"),
+            "another signal": ("kill -s KILL $$\n", "^CAIRO-LIMIT-ERROR: .*more than 512 MB.*\\n0$"),
             "short": ("printf 1VSC\n", "^CAIRO-LIMIT-ERROR.*\\n0$"),
             "other start": (answer("2VSC", version, 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
             "other version": (answer("1VSC", "0.9.0", 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
             "more": (answer("1VSC", version, 0, zero32 + none + "; printf x"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
-            "an image": (answer("1VSC", version, 0, zero32 + "printf '\\001" + strmul("\\000", 7) + "'; printf x"),
+            "an image": (answer("1VSC", version, 0, zero32 + "printf '\\001" + strmul("\\000", 7)
+                + "\\001" + strmul("\\000", 7) + "'; printf x"),
                 "^CAIRO-ERROR: .*does not fit.*\\n0$"),
             "not a number": (answer("1VSC", version, 0, "printf '" + strmul("\\377", 32) + "'; " + none),
                 "^CAIRO-ERROR: .*does not fit.*\\n0$"),
             "error code": (answer("1VSC", version, 0, zero32 + none + "; exit 3"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
             "unknown status": (answer("1VSC", version, 99, zero32 + none), "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "no fence": (answer("1VSC", version, 0, zero32 + "printf '" + strmul("\\000", 16) + "'"),
+                "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "other fences": (answer("1VSC", version, 0, zero32 + "printf '" + strmul("\\000", 8) + "\\006"
+                + strmul("\\000", 7) + "'"), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "no Landlock": (answer("1VSC", version, 7, zero32 + "printf '" + strmul("\\000", 16) + "'"),
+                "^CAIRO-LIMIT-ERROR: .*does not offer Landlock.*\\n0$"),
             "document": (answer("1VSC", version, 3, zero32 + none), "^CAIRO-ERROR: .*cannot be read\\n0$"),
         };
         foreach hash<auto> i in (rows.pairIterator()) {
@@ -932,5 +969,157 @@ printf('%y\n', before == during);
                 assertTrue(q.get());
             }
         });
+    }
+
+    #! the program has tried that it cannot open other files, use the network or reach another process
+    private testFences() {
+        assertTrue(inlist("files", fences));
+        # the same for each caller
+        list<string> got;
+        assertEq("ok", governed(sub () { got = CairoSvgReader::getSandboxFences(); }));
+        assertEq(fences, got);
+        if (Qore::PlatformCPU =~ /^(x86_64|aarch64)$/) {
+            assertTrue(inlist("calls", fences));
+        }
+    }
+
+    #! code that more than one sandbox governs has the places of each of them
+    private testNested() {
+        string log = dir + "/log";
+        string program = sprintf("echo + >> '%s'; /bin/sleep 0.3; echo - >> '%s'\n", log, log);
+        # a call that sandbox b governs, made by code that sandbox a governs
+        string form = "Queue q();
+code nested = sub (SandboxManager a, SandboxManager b) {
+    Program outer(PO_NEW_STYLE);
+    outer.setSandboxManager(a);
+    Program inner(PO_NEW_STYLE);
+    inner.setSandboxManager(b);
+    SandboxManager::callGoverned(auto sub () {
+        try {
+            SandboxManager::callGovernedComposed(reader, inner);
+            q.push('ok');
+        } catch (hash<ExceptionInfo> ex) {
+            # the program gives no answer
+            q.push(ex.err);
+        }
+    }, outer);
+};
+SandboxManager one();
+list<SandboxManager> others = map new SandboxManager(), xrange(6);
+SandboxManager last();
+for (int i = 0; i < 6; ++i) {
+    background nested(%s);
+}
+map printf('%%s ', q.get()), xrange(6);
+printf('\n');
+";
+        code<int(string)> run_all = int sub (string script) {
+            unlink(log);
+            assertEq(trim(strmul("CAIRO-LIMIT-ERROR ", 6)), trim(other(program, script)));
+            int now = 0;
+            int highest = 0;
+            foreach string line in (ReadOnlyFile::readTextFile(log).split("\n")) {
+                now += line == "+" ? 1 : (line == "-" ? -1 : 0);
+                highest = max(highest, now);
+            }
+            return highest;
+        };
+        code<int(string)> most = int sub (string managers) {
+            return run_all(sprintf(form, managers));
+        };
+        # one sandbox, whether it is the outer or the inner one, or the same twice
+        assertEq(2, most("one, others[i]"));
+        assertEq(2, most("others[i], one"));
+        assertEq(2, most("one, one"));
+        # also if it was made after the others
+        assertEq(2, most("others[i], last"));
+        # none that is the same
+        assertGe(min(backquote("nproc").toInt(), 3), most("others[i], others[5 - i]"));
+        # a Program that sandboxed code has created keeps its sandbox, also without the Program of that code
+        assertEq(2, run_all("Program outer(PO_NEW_STYLE);
+outer.setSandboxManager(new SandboxManager());
+outer.parse(\"Program sub get() {
+    Program p(PO_NEW_STYLE);
+    p.parse('%requires cairo
+sub read(binary doc) { new CairoSvgReader(doc); }', 'made');
+    return p;
+}\", 'outer');
+Program made = outer.callFunction('get');
+delete outer;
+Queue q();
+for (int i = 0; i < 6; ++i) {
+    background sub () {
+        try {
+            made.callFunction('read', doc);
+            q.push('ok');
+        } catch (hash<ExceptionInfo> ex) {
+            q.push(ex.err);
+        }
+    }();
+}
+map printf('%s ', q.get()), xrange(6);
+printf('\n');
+"));
+    }
+
+    #! a child process made with fork() while other threads have all places, or start programs
+    private testFork() {
+        # the places of the parent are not taken in the child
+        string log = dir + "/log";
+        unlink(log);
+        string script = "Queue q();
+SandboxManager sm();
+for (int i = 0; i < 2; ++i) {
+    background sub () { q.push(governed(reader, sm)); }();
+}
+while (True) {
+    *string log = is_file('" + log + "') ? ReadOnlyFile::readTextFile('" + log + "') : NOTHING;
+    if (log && log.size() >= 4) {
+        break;
+    }
+    usleep(1ms);
+}
+int pid = fork();
+if (!pid) {
+    date start = now_us();
+    string rc = governed(reader, sm);
+    printf('%s %y\n', rc, now_us() - start < 2s);
+    exit(0);
+}
+printf('%s %s\n', q.get(), q.get());
+";
+        # the third program is that of the child, whose text comes first; the output ends with both processes
+        string program = sprintf("echo + >> '%s'; [ $(/usr/bin/wc -l < '%s') -ge 3 ] || /bin/sleep 3; exit 1\n", log,
+            log);
+        assertRegex("^CAIRO-LIMIT-ERROR.* True\nCAIRO-LIMIT-ERROR", other(program, script));
+
+        # processes that are made meanwhile do not keep an answer from its end
+        script = "Counter c(4);
+Queue q();
+for (int i = 0; i < 4; ++i) {
+    background sub () {
+        on_exit c.dec();
+        for (int j = 0; j < 10; ++j) {
+            q.push(governed(reader));
+        }
+    }();
+}
+list<int> pids = ();
+date start = now_us();
+while (c.getCount()) {
+    int pid = fork();
+    if (!pid) {
+        sleep(20s);
+        exit(0);
+    }
+    push pids, pid;
+    usleep(5ms);
+}
+bool fast = now_us() - start < 15s;
+map kill($1, SIGKILL), pids;
+hash<string, bool> seen = map {q.get(): True}, xrange(q.size());
+printf('%y %y\n', keys seen, fast);
+";
+        assertEq("[\"ok\"] True", other(NOTHING, script, True));
     }
 }

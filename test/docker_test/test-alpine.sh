@@ -26,7 +26,7 @@ echo "export QORE_GID=1000" >> ${ENV_FILE}
 export MAKE_JOBS=4
 
 # install dependencies
-apk add --no-cache cairo-dev librsvg-dev
+apk add --no-cache cairo-dev librsvg-dev fontconfig-dev
 
 # build module and install
 echo && echo "-- building module --"

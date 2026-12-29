@@ -28,13 +28,15 @@
     CairoSvgProtocol.h for both, and CairoSvgChild.h for the caller.
 
     The document can be made to do harm, so the program limits itself before it reads one: its CPU time, its memory,
-    and no file is written.  librsvg gets no address of the document, and then opens no other file or address that the
-    document names.
+    what it can open (see CairoSvgFences.h), and no file is written.  librsvg gets no address of the document, and then
+    opens no other file or address that the document names.
 */
 
+#include "CairoSvgFences.h"
 #include "CairoSvgProtocol.h"
 
 #include <cairo.h>
+#include <fontconfig/fontconfig.h>
 #include <librsvg/rsvg.h>
 
 #ifdef __GLIBC__
@@ -55,6 +57,9 @@
 namespace {
 //! Set if a library reports a problem, such as a font that could not be loaded: a part of the result is missing then
 volatile bool incomplete = false;
+
+//! The fences that stand
+uint32_t fences = 0;
 
 GLogWriterOutput write_log(GLogLevelFlags level, const GLogField*, gsize, gpointer) {
     if (level & (G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_WARNING)) {
@@ -101,6 +106,7 @@ int answer(uint32_t status, const double* values = nullptr, uint64_t image_size 
         std::copy_n(values, 4, rv.values);
     }
     rv.image_size = image_size;
+    rv.fences = fences;
     return write_all(&rv, sizeof(rv)) ? 0 : 1;
 }
 
@@ -148,13 +154,32 @@ bool limit_process(const CairoSvgRequest& request) {
         && set_limit(RLIMIT_NOFILE, 64, 64);
 }
 
+//! Lets the program open only what fonts and libraries need; returns the fences that stand
+uint32_t set_fences() {
+    // fontconfig reads its configuration here, and the directories of the fonts are known after it
+    CairoSvgFences rv;
+    if (FcInit()) {
+        for (FcStrList* list : {FcConfigGetConfigDirs(nullptr), FcConfigGetFontDirs(nullptr),
+            FcConfigGetCacheDirs(nullptr)}) {
+            if (list) {
+                while (const FcChar8* dir = FcStrListNext(list)) {
+                    rv.allow(reinterpret_cast<const char*>(dir));
+                }
+                FcStrListDone(list);
+            }
+        }
+    }
+    return rv.set();
+}
+
 bool check_request(const CairoSvgRequest& r) {
     if (r.magic != CairoSvgMagic || r.version[sizeof(r.version) - 1] || strcmp(r.version, QORE_CAIRO_VERSION)
-            || !r.document_size || r.document_size > CairoMaxSvgSize
+            || (r.operation == CSO_FENCES ? r.document_size : !r.document_size)
+            || r.document_size > CairoMaxSvgSize
             || r.memory < CairoMinSvgMemory || r.memory > CairoSvgMemory) {
         return false;
     }
-    if (r.operation == CSO_SIZE) {
+    if (r.operation == CSO_SIZE || r.operation == CSO_FENCES) {
         return true;
     }
     if (!(r.document_width > 0 && std::isfinite(r.document_width) && r.document_height > 0
@@ -243,6 +268,14 @@ int run() {
     }
     if (!limit_process(request)) {
         return answer(CSS_LIMITS);
+    }
+    fences = set_fences();
+    if (!(fences & CSF_FILES)) {
+        return answer(CSS_FENCE);
+    }
+    if (request.operation == CSO_FENCES) {
+        fences = CairoSvgFences::test(fences);
+        return answer(fences & CSF_FILES ? CSS_OK : CSS_FENCE);
     }
     void* document = malloc(request.document_size);
     if (!document) {

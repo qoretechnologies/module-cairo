@@ -39,14 +39,29 @@
 #include <cerrno>
 #include <cmath>
 
+#ifndef QORE_CAIRO_SVG_CHILD
+static void raise_platform(ExceptionSink* xsink) {
+    xsink->raiseException("CAIRO-LIMIT-ERROR", "SVG documents cannot be used on this platform, or with this version of "
+        "Qore, if a sandbox governs the calling code");
+}
+#endif
+
+//! Returns true if the calling code is sandboxed
+/** Such code has a sandbox manager; the mark of its Program is asked as well, so that it could not draw in this process
+    if there were code without one.
+*/
+static bool is_sandboxed() {
+    return QoreSandboxManagerHelper(QoreSandboxManagerHelper::All)
+        || QoreModuleCommandRestrictions::getCallerRestrictions().isSandboxed();
+}
+
 bool QoreCairoSvgReader::useChild(ExceptionSink* xsink) const {
     // what librsvg needs depends on the document, and cannot be limited in this process
 #ifdef QORE_CAIRO_SVG_CHILD
     if (loaded && !handle) {
         return true;
     }
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::All);
-    if (!smh) {
+    if (!is_sandboxed()) {
         return false;
     }
     if (loaded && !document) {
@@ -56,10 +71,8 @@ bool QoreCairoSvgReader::useChild(ExceptionSink* xsink) const {
     }
     return true;
 #else
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::All);
-    if (smh) {
-        xsink->raiseException("CAIRO-LIMIT-ERROR", "SVG documents cannot be used on this platform if a sandbox governs "
-            "the calling code");
+    if (is_sandboxed()) {
+        raise_platform(xsink);
     }
     return false;
 #endif
@@ -448,6 +461,26 @@ bool QoreCairoSvgReader::isAvailable() {
     return true;
 }
 
+QoreListNode* QoreCairoSvgReader::getSandboxFences(ExceptionSink* xsink) {
+#ifdef QORE_CAIRO_SVG_CHILD
+    uint32_t fences = CairoSvgChild::getFences(xsink);
+    ReferenceHolder<QoreListNode> rv(new QoreListNode(stringTypeInfo), xsink);
+    if (fences & CSF_FILES) {
+        rv->push(new QoreStringNode("files"), xsink);
+    }
+    if (fences & CSF_NETWORK) {
+        rv->push(new QoreStringNode("network"), xsink);
+    }
+    if (fences & CSF_CALLS) {
+        rv->push(new QoreStringNode("calls"), xsink);
+    }
+    return *xsink ? nullptr : rv.release();
+#else
+    raise_platform(xsink);
+    return nullptr;
+#endif
+}
+
 #else // !HAVE_RSVG
 
 QoreCairoSvgReader::QoreCairoSvgReader(const std::string& path, ExceptionSink* xsink) {
@@ -492,6 +525,11 @@ QoreHashNode* QoreCairoSvgReader::getMetadata(ExceptionSink* xsink) {
 
 bool QoreCairoSvgReader::isAvailable() {
     return false;
+}
+
+QoreListNode* QoreCairoSvgReader::getSandboxFences(ExceptionSink* xsink) {
+    xsink->raiseException("MISSING-FEATURE-ERROR", "librsvg is not available");
+    return nullptr;
 }
 
 #endif // HAVE_RSVG

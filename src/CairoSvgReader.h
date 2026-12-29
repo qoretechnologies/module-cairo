@@ -57,6 +57,9 @@ public:
 
     static bool isAvailable();
 
+    //! Returns the names of the fences of the program for documents under a sandbox
+    DLLLOCAL static QoreListNode* getSandboxFences(ExceptionSink* xsink);
+
 private:
 #ifdef HAVE_RSVG
     //! Not set if the document was read under a sandbox: librsvg only gets it in a process of its own then

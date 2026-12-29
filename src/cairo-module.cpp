@@ -92,4 +92,7 @@ static void cairo_module_delete() {
     // NOTE: do NOT call cairo_debug_reset_static_data() here; Qore's GC may
     // not have collected all Cairo objects yet, and the function asserts that
     // all internal hash tables are empty (font cache, etc.)
+#ifdef QORE_CAIRO_SVG_CHILD
+    CairoSvgChild::del();
+#endif
 }

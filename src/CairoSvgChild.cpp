@@ -29,6 +29,7 @@
 #ifdef QORE_CAIRO_SVG_CHILD
 
 #include <qore/QoreCondition.h>
+#include <qore/QoreForkHandler.h>
 #include <qore/QoreSandboxManager.h>
 #include <qore/SystemEnvironment.h>
 #include <qore/qore_thread.h>
@@ -90,7 +91,23 @@ private:
 QoreThreadLock places_lock;
 QoreCondition places_free;
 unsigned places_used = 0;
-std::map<const QoreSandboxManager*, unsigned> sandbox_places;
+//! By the numbers of qore_sandbox_member_ids()
+std::map<uint64_t, unsigned> sandbox_places;
+
+//! Held while a program is started, so that no fork() of another thread copies the end of the socket that is for it:
+//! the end of an answer would not be seen as long as such a process runs
+QoreThreadLock start_lock;
+
+QoreForkHandlerRegistration* places_handler = nullptr;
+QoreForkHandlerRegistration* start_handler = nullptr;
+
+//! In a child process after fork(): the threads that hold places or wait for them are not there
+void fork_child_places(void* lock) {
+    new (&places_free) QoreCondition;
+    places_used = 0;
+    sandbox_places.clear();
+    qore_fork_child_thread_lock(lock);
+}
 
 //! Returns the number of CPUs that this process can use
 unsigned get_cpus() {
@@ -104,11 +121,12 @@ unsigned get_cpus() {
 //! The place of a program among those that can run at the same time
 class Place {
 public:
-    //! Waits for a place
-    Place(const QoreSandboxManager* sandbox, const Deadline& deadline, ExceptionSink* xsink) : sandbox(sandbox) {
+    //! Waits for a place, for each sandbox with one of the numbers
+    Place(std::vector<uint64_t>&& sandboxes, const Deadline& deadline, ExceptionSink* xsink)
+            : sandboxes(std::move(sandboxes)) {
         static const unsigned max = get_cpus();
         AutoLocker al(places_lock);
-        while (places_used >= max || (sandbox && getUsed() >= CairoSvgSandboxPrograms)) {
+        while (places_used >= max || isFull()) {
             // a wait of 0 ms would have no end
             int ms = deadline.left();
             if (!ms) {
@@ -119,8 +137,14 @@ public:
                 return;
             }
         }
-        if (sandbox) {
-            ++sandbox_places[sandbox];
+        size_t done = 0;
+        try {
+            for (; done < this->sandboxes.size(); ++done) {
+                ++sandbox_places[this->sandboxes[done]];
+            }
+        } catch (...) {
+            release(done);
+            throw;
         }
         ++places_used;
         taken = true;
@@ -130,12 +154,7 @@ public:
         if (taken) {
             AutoLocker al(places_lock);
             --places_used;
-            if (sandbox) {
-                auto i = sandbox_places.find(sandbox);
-                if (!--i->second) {
-                    sandbox_places.erase(i);
-                }
-            }
+            release(sandboxes.size());
             // the next one can be waiting for its sandbox, so all of them look
             places_free.broadcast();
         }
@@ -149,12 +168,25 @@ public:
     }
 
 private:
-    const QoreSandboxManager* sandbox;
+    std::vector<uint64_t> sandboxes;
     bool taken = false;
 
-    unsigned getUsed() const {
-        auto i = sandbox_places.find(sandbox);
-        return i == sandbox_places.end() ? 0 : i->second;
+    //! Returns true if one of the sandboxes has all of its programs
+    bool isFull() const {
+        return std::any_of(sandboxes.begin(), sandboxes.end(), [](uint64_t id) {
+            auto i = sandbox_places.find(id);
+            return i != sandbox_places.end() && i->second >= CairoSvgSandboxPrograms;
+        });
+    }
+
+    //! Gives back the places of the first sandboxes
+    void release(size_t count) {
+        for (size_t n = 0; n < count; ++n) {
+            auto i = sandbox_places.find(sandboxes[n]);
+            if (!--i->second) {
+                sandbox_places.erase(i);
+            }
+        }
     }
 };
 
@@ -187,13 +219,7 @@ public:
         if (program.empty()) {
             return raiseStart(ENOENT, xsink);
         }
-        int fds[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds)) {
-            return raiseStart(errno, xsink);
-        }
-        fd = fds[0];
-        int rc = fcntl(fd, F_SETFL, O_NONBLOCK) ? errno : spawn(fds[1]);
-        close(fds[1]);
+        int rc = connectAndSpawn();
         return rc ? raiseStart(rc, xsink) : 0;
     }
 
@@ -237,6 +263,17 @@ private:
         xsink->raiseErrnoException("CAIRO-ERROR", err, "SVG documents cannot be used here: the program qore-cairo-svg "
             "of the cairo module cannot be started");
         return -1;
+    }
+
+    int connectAndSpawn() {
+        AutoLocker al(start_lock);
+        int fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds)) {
+            return errno;
+        }
+        ON_BLOCK_EXIT(close, fds[1]);
+        fd = fds[0];
+        return fcntl(fd, F_SETFL, O_NONBLOCK) ? errno : spawn(fds[1]);
     }
 
     //! Starts the program with the given socket; returns 0 or an error code
@@ -366,6 +403,10 @@ int raise_status(uint32_t status, uint64_t memory, ExceptionSink* xsink) {
         case CSS_DRAW:
             xsink->raiseException("CAIRO-ERROR", "failed to render SVG: the document cannot be drawn");
             break;
+        case CSS_FENCE:
+            xsink->raiseException("CAIRO-LIMIT-ERROR", "SVG documents cannot be used here if a sandbox governs the "
+                "calling code: the system does not offer Landlock, which keeps them from the files of this process");
+            break;
         default:
             xsink->raiseException("CAIRO-LIMIT-ERROR", "the SVG document cannot be used: it needs more than " QLLD
                 " MB of memory, or cannot be drawn completely", static_cast<int64>(memory / (1024 * 1024)));
@@ -388,6 +429,10 @@ int raise_end(int status, uint64_t memory, ExceptionSink* xsink) {
 } // namespace
 
 void CairoSvgChild::init() {
+    places_handler = qore_register_fork_handler(QFR_MODULE_CANCELLABLE, "cairo_svg_places",
+        qore_fork_prepare_thread_lock, qore_fork_parent_thread_lock, fork_child_places, &places_lock);
+    start_handler = qore_register_fork_handler(QFR_MODULE_LEAF, "cairo_svg_start", qore_fork_prepare_thread_lock,
+        qore_fork_parent_thread_lock, qore_fork_child_thread_lock, &start_lock);
     Dl_info info;
     if (!dladdr(reinterpret_cast<const void*>(&CairoSvgChild::init), &info) || !info.dli_fname) {
         return;
@@ -400,12 +445,26 @@ void CairoSvgChild::init() {
     }
 }
 
+void CairoSvgChild::del() {
+    qore_unregister_fork_handler(start_handler);
+    qore_unregister_fork_handler(places_handler);
+    start_handler = places_handler = nullptr;
+}
+
+uint32_t CairoSvgChild::getFences(ExceptionSink* xsink) {
+    CairoSvgRequest request = {};
+    request.operation = CSO_FENCES;
+    double values[4];
+    uint32_t rv = 0;
+    return run(request, nullptr, 0, values, nullptr, xsink, &rv) ? 0 : rv;
+}
+
 int CairoSvgChild::run(CairoSvgRequest& request, const void* document, size_t size, double (&values)[4],
-        unsigned char* pixels, ExceptionSink* xsink) {
+        unsigned char* pixels, ExceptionSink* xsink, uint32_t* fences) {
     if (qore_check_cancel(xsink, what)) {
         return -1;
     }
-    if (!size || size > CairoMaxSvgSize) {
+    if ((!size && request.operation != CSO_FENCES) || size > CairoMaxSvgSize) {
         xsink->raiseException("CAIRO-LIMIT-ERROR", "an SVG document can have up to " QLLD " bytes, and this one has "
             QLLD, static_cast<int64>(CairoMaxSvgSize), static_cast<int64>(size));
         return -1;
@@ -434,7 +493,7 @@ int CairoSvgChild::run(CairoSvgRequest& request, const void* document, size_t si
         ? static_cast<uint64_t>(request.image_width) * static_cast<uint64_t>(request.image_height) * 4 : 0;
     try {
         Deadline deadline;
-        Place place(sandbox.get(), deadline, xsink);
+        Place place(qore_sandbox_member_ids(), deadline, xsink);
         if (!place) {
             return -1;
         }
@@ -461,7 +520,8 @@ int CairoSvgChild::run(CairoSvgRequest& request, const void* document, size_t si
         if (answer.status != CSS_OK) {
             return raise_status(answer.status, memory, xsink);
         }
-        if (answer.image_size != image_size
+        // no answer counts from a program that could open other files
+        if (answer.image_size != image_size || !(answer.fences & CSF_FILES)
                 || !std::all_of(answer.values, answer.values + 4, [](double v) { return std::isfinite(v); })) {
             return raise_status(CSS_REQUEST, memory, xsink);
         }
@@ -484,6 +544,9 @@ int CairoSvgChild::run(CairoSvgRequest& request, const void* document, size_t si
             return raise_end(status, memory, xsink);
         }
         std::copy_n(answer.values, 4, values);
+        if (fences) {
+            *fences = answer.fences;
+        }
     } catch (const std::bad_alloc&) {
         xsink->raiseException("CAIRO-LIMIT-ERROR", "there is not enough memory for the SVG document");
         return -1;
