@@ -112,8 +112,9 @@
       cannot look into the process of %Qore.  This is Landlock, which has been part of the Linux kernel since version
       5.13 and can be switched off there; without it, no document is used under a sandbox.
     - It cannot use TCP ports, where the system offers this (Linux 6.7 or later).
-    - System calls for sockets, for other programs and for other processes, new ones too, fail, as do those that change
-      the rights, the times or the attributes of files, where the system offers this (x86_64 and aarch64).
+    - System calls for sockets, for other programs and for other processes, new ones too, and for signals to them, fail,
+      as do those that change the rights, the times or the attributes of files, where the system offers this (x86_64
+      and aarch64).
 
     @ref Qore::Cairo::CairoSvgReader::getSandboxFences() "CairoSvgReader::getSandboxFences()" returns which of them
     stand on a system.  They are additional protection, not a guarantee: keep librsvg and the libraries that it uses up

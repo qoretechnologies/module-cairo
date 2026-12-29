@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 namespace {
 // The numbers and structures of Landlock are written out here: the headers of the system can be older than its kernel.
@@ -82,7 +83,7 @@ struct __attribute__((packed)) PathBeneathAttr {
 */
 const uint32_t refused_calls[] = {
     // sockets
-    __NR_socket, __NR_connect,
+    __NR_socket, __NR_socketpair, __NR_connect,
     // other programs and processes
     __NR_execve, __NR_execveat, __NR_kill, __NR_tkill, __NR_rt_sigqueueinfo, __NR_rt_tgsigqueueinfo, __NR_ptrace,
     __NR_process_vm_readv, __NR_process_vm_writev, __NR_unshare, __NR_setns, 424 /* pidfd_send_signal */,
@@ -109,6 +110,11 @@ constexpr uint32_t SysClone3 = 435;
 
 //! Those that fail for another process: the argument with its ID can be the own one, or 0
 const uint32_t own_calls[] = {__NR_tgkill, __NR_prlimit64};
+
+//! The commands of fcntl() that fail: they choose a process that gets a signal, and which one
+/** Landlock knows this only from its version 6.
+*/
+const uint32_t refused_commands[] = {F_SETOWN, F_SETOWN_EX, F_SETSIG};
 
 bool set_calls() {
     const uint32_t refuse = SECCOMP_RET_ERRNO | EPERM;
@@ -144,6 +150,17 @@ bool set_calls() {
         code.push_back(BPF_STMT(BPF_RET | BPF_K, refuse));
         code.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
+    constexpr uint8_t commands = std::size(refused_commands);
+    code.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fcntl, 0, commands + 3));
+    // the kernel takes the lower half of the second argument as the command
+    code.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[1])));
+    for (uint8_t i = 0; i < commands; ++i) {
+        // to the last statement of this block
+        code.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, refused_commands[i],
+            static_cast<uint8_t>(commands - i), 0));
+    }
+    code.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    code.push_back(BPF_STMT(BPF_RET | BPF_K, refuse));
     code.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     sock_fprog prog = {static_cast<unsigned short>(code.size()), code.data()};
     return !prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
@@ -163,6 +180,21 @@ bool no_process(long rc, int err) {
     return failed(rc, err);
 }
 
+//! Tries the commands of fcntl() that must fail, and those that must not
+bool test_commands() {
+    int pair[2];
+    struct f_owner_ex owner = {F_OWNER_PID, getpid()};
+    int flags = fcntl(STDIN_FILENO, F_GETFD);
+    // without a descriptor nothing is set if a command is not refused
+    return failed(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair), EPERM)
+        && failed(fcntl(-1, F_SETOWN, getpid()), EPERM) && failed(fcntl(-1, F_SETOWN_EX, &owner), EPERM)
+        && failed(fcntl(-1, F_SETSIG, SIGIO), EPERM)
+        // the kernel ignores the upper half of the command
+        && failed(syscall(__NR_fcntl, -1L, (1L << 32) | F_SETOWN, static_cast<long>(getpid())), EPERM)
+        && failed(fcntl(-1, F_GETFD), EBADF) && fcntl(STDIN_FILENO, F_GETFL) >= 0 && flags >= 0
+        && !fcntl(STDIN_FILENO, F_SETFD, flags);
+}
+
 //! Tries all calls that must fail, and those that must not
 bool test_calls() {
     // the arguments do nothing if a call is not refused
@@ -175,7 +207,8 @@ bool test_calls() {
     char* const none[] = {nullptr};
     const char* path = "/nonexistent";
     struct rlimit rl;
-    return no_process(fork(), EPERM) && failed(chmod(path, 0600), EPERM) && failed(fchmod(-1, 0600), EPERM)
+    return test_commands() && no_process(fork(), EPERM)
+        && failed(chmod(path, 0600), EPERM) && failed(fchmod(-1, 0600), EPERM)
         && failed(chown(path, 0, 0), EPERM) && failed(fchown(-1, 0, 0), EPERM)
         && failed(utimensat(AT_FDCWD, path, nullptr, 0), EPERM)
         && failed(setxattr(path, "user.a", "", 0, 0), EPERM) && failed(removexattr(path, "user.a"), EPERM)
