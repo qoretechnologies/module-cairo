@@ -103,16 +103,17 @@
     - The document can contain images as \c data: addresses.  Files and other addresses that it names are not opened.
     - A document that was read from a file by code without a sandbox cannot be used by code with one; give it to the
       reader as binary data.
-    - If there is not enough memory for a font or another part of the document, the call is refused; the picture is not
-      drawn without it.
+    - If the process gets no memory at any time, for a font for example, it ends and the call is refused; the picture is
+      not drawn without a part of the document.
+    - Fonts are not found below the directory in \c FONTCONFIG_SYSROOT, with or without a sandbox: Cairo does not use it.
 
     Before the process reads the document, it gives up rights that no document needs:
     - It can open files only for reading, and only the directories with the fonts, the libraries and \c /usr/share.  It
       cannot look into the process of %Qore.  This is Landlock, which has been part of the Linux kernel since version
       5.13 and can be switched off there; without it, no document is used under a sandbox.
     - It cannot use TCP ports, where the system offers this (Linux 6.7 or later).
-    - System calls for sockets, other programs and other processes fail, where the system offers this (x86_64 and
-      aarch64).
+    - System calls for sockets, for other programs and for other processes, new ones too, fail, as do those that change
+      the rights, the times or the attributes of files, where the system offers this (x86_64 and aarch64).
 
     @ref Qore::Cairo::CairoSvgReader::getSandboxFences() "CairoSvgReader::getSandboxFences()" returns which of them
     stand on a system.  They are additional protection, not a guarantee: keep librsvg and the libraries that it uses up

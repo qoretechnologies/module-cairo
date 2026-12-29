@@ -145,11 +145,12 @@ target_compile_definitions(${module_name} PRIVATE QORE_CAIRO_VERSION="${PROJECT_
 # SVG documents that are used under a sandbox are read and drawn by a program of its own with limits; the module finds it
 # beside itself, in the build directory as well as where it is installed
 if (RSVG_FOUND AND FONTCONFIG_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(qore-cairo-svg src/qore-cairo-svg.cpp src/CairoSvgFences.cpp)
+    add_executable(qore-cairo-svg src/qore-cairo-svg.cpp src/CairoSvgFences.cpp src/CairoSvgMemory.cpp)
     target_include_directories(qore-cairo-svg PRIVATE ${LIBCAIRO_INCLUDE_DIRS} ${RSVG_INCLUDE_DIRS}
         ${FONTCONFIG_INCLUDE_DIRS})
     target_compile_definitions(qore-cairo-svg PRIVATE QORE_CAIRO_VERSION="${PROJECT_VERSION}")
-    target_link_libraries(qore-cairo-svg ${LIBCAIRO_LINK} ${RSVG_LINK_LIBRARIES} ${FONTCONFIG_LINK_LIBRARIES})
+    target_link_libraries(qore-cairo-svg ${LIBCAIRO_LINK} ${RSVG_LINK_LIBRARIES} ${FONTCONFIG_LINK_LIBRARIES}
+        ${CMAKE_DL_LIBS})
     target_compile_definitions(${module_name} PRIVATE HAVE_CAIRO_SVG_PROGRAM=1)
     add_dependencies(${module_name} qore-cairo-svg)
 endif()

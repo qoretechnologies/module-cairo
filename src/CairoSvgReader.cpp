@@ -405,6 +405,10 @@ QoreHashNode* QoreCairoSvgReader::getInkRect(ExceptionSink* xsink) {
     }
 #ifdef QORE_CAIRO_SVG_CHILD
     if (useChild(xsink)) {
+        if (!(width > 0 && std::isfinite(width) && height > 0 && std::isfinite(height))) {
+            xsink->raiseException("CAIRO-ERROR", "failed to get SVG ink geometry: the document has no valid size");
+            return nullptr;
+        }
         CairoSvgRequest request = {};
         request.operation = CSO_INK;
         request.document_width = width;

@@ -36,7 +36,8 @@
 /** They cannot be got back.  Two parts of the Linux kernel are used, each only as far as the kernel has it:
     - Landlock: files can be opened only below the directories given, for reading; TCP ports cannot be used; and other
       processes cannot be inspected, nor reached with a signal
-    - seccomp: the system calls for sockets, other programs and other processes fail with \c EPERM
+    - seccomp: the system calls for sockets, for other programs and processes, new ones too, and for the rights, times
+      and attributes of files fail
 */
 class CairoSvgFences {
 public:

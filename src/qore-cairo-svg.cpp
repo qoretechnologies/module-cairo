@@ -33,6 +33,7 @@
 */
 
 #include "CairoSvgFences.h"
+#include "CairoSvgMemory.h"
 #include "CairoSvgProtocol.h"
 
 #include <cairo.h>
@@ -49,6 +50,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -60,6 +62,9 @@ volatile bool incomplete = false;
 
 //! The fences that stand
 uint32_t fences = 0;
+
+//! Set by the thread that writes the answer
+std::atomic<bool> answered{false};
 
 GLogWriterOutput write_log(GLogLevelFlags level, const GLogField*, gsize, gpointer) {
     if (level & (G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_WARNING)) {
@@ -97,6 +102,12 @@ bool write_all(const void* data, size_t size) {
 }
 
 int answer(uint32_t status, const double* values = nullptr, uint64_t image_size = 0) {
+    if (answered.exchange(true)) {
+        // another thread got no memory, and ends the program
+        while (true) {
+            pause();
+        }
+    }
     CairoSvgAnswer rv;
     memset(&rv, 0, sizeof(rv));
     rv.magic = CairoSvgMagic;
@@ -278,9 +289,6 @@ int run() {
         return answer(fences & CSF_FILES ? CSS_OK : CSS_FENCE);
     }
     void* document = malloc(request.document_size);
-    if (!document) {
-        return answer(CSS_MEMORY);
-    }
     if (!read_all(document, request.document_size)) {
         return 1;
     }
@@ -311,6 +319,11 @@ int run() {
     return answer(incomplete ? static_cast<uint32_t>(CSS_INCOMPLETE) : static_cast<uint32_t>(CSS_OK), values);
 }
 } // namespace
+
+void cairo_svg_no_memory() {
+    // if the answer has been written already, the pixels that are missing after it show the caller that it is not valid
+    _exit(answered ? 1 : answer(CSS_MEMORY));
+}
 
 int main() {
     // it ends with the thread that has started it and waits for it; if that is gone already, the read below ends it

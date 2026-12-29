@@ -98,6 +98,8 @@ class SvgChildTest inherits QUnit::Test {
             addTestCase("deadline", \testDeadline());
             addTestCase("end of the caller", \testCallerEnd());
             addTestCase("fonts", \testFonts());
+            addTestCase("each failed allocation", \testNoMemory());
+            addTestCase("a font that cannot be opened", \testNoFontFile());
             addTestCase("number of programs", \testPlaces());
             addTestCase("other answers", \testAnswers());
             addTestCase("no program", \testNoProgram());
@@ -497,6 +499,19 @@ class SvgChildTest inherits QUnit::Test {
         assertEq("ok", governed(sub () { new CairoSvgReader(binary(svg(strmul("<!--" + strmul("x", MiB)
             + "-->", 15)))); }));
 
+        # a document without a size
+        foreach string size in ("width=\"0\" height=\"0\"", "width=\"0\" height=\"30\"") {
+            binary none = binary("<svg xmlns=\"http://www.w3.org/2000/svg\" " + size + "><rect width=\"5\" "
+                "height=\"5\"/></svg>");
+            assertRegex("^CAIRO-ERROR: .*the document has no valid size", governed(sub () {
+                new CairoSvgReader(none).getInkRect();
+            }), size);
+            CairoSurface empty = image();
+            binary before = empty.writeToPngData();
+            assertEq("ok", governed(sub () { new CairoSvgReader(none).renderTo(new CairoContext(empty)); }), size);
+            assertEq(before, empty.writeToPngData(), size);
+        }
+
         # the size of the image: nothing is allocated for it
         SandboxManager sm();
         sm.setMemoryLimit(330 * MiB);
@@ -749,36 +764,124 @@ governed(sub () { new CairoSvgReader(doc).renderTo(new CairoContext(CairoSurface
         if (!text) {
             testSkip("the system has no font");
         }
-        string script = "printf('%s\n', governed(sub () {
-    CairoSvgReader r(binary('" + svg(text) + "'));
-    r.renderTo(new CairoContext(CairoSurface::createImage(40, 30)));
-}));
-";
-        # the program with less memory than it asks for
-        string form = "ulimit -v %d; exec '" + modules + "/qore-cairo-svg'\n";
-        assertEq("ok", other(sprintf(form, 128 * 1024), script));
-        int refused = 0;
-        # in a part of these sizes, the libraries only report that there is no font, and draw the rest
-        for (int size = 46 * 1024; size >= 34 * 1024; size -= 256) {
-            string rc = other(sprintf(form, size), script);
-            if (rc != "ok") {
-                assertRegex("^CAIRO-(LIMIT-)?ERROR", rc, size + " kB");
-                ++refused;
-            } else {
-                # the picture is complete then
-                assertEq("True", other(sprintf(form, size), "binary doc1 = binary('" + svg(text) + "');
+        string layers = "<g opacity=\"0.99\">";
+        string end = "</g>";
+        map (layers += "<text x=\"2\" y=\"25\" font-size=\"10\" font-family=\"" + $1 + "\">Ab</text>"),
+            ("sans", "serif", "monospace");
+        # the program with less memory than it asks for: the libraries go on without a font if they get none for it
+        string form = "ulimit -v $(cat '" + dir + "/size'); exec '" + modules + "/qore-cairo-svg'\n";
+        foreach string content in (text, strmul("<g opacity=\"0.99\">", 40) + layers + strmul(end, 41)) {
+            string rv = other(form, "binary doc1 = binary('" + svg(content) + "');
 code<binary()> draw = binary sub () {
     CairoSurface s = CairoSurface::createImage(40, 30);
     new CairoSvgReader(doc1).renderTo(new CairoContext(s));
     return s.writeToPngData();
 };
-binary got;
-governed(sub () { got = draw(); });
-printf('%y\n', got == draw());
-"), size + " kB");
+binary good = draw();
+code<string(int)> at = string sub (int size) {
+    File f();
+    f.open2('" + dir + "/size', O_CREAT | O_WRONLY | O_TRUNC);
+    f.write(size.toString());
+    f.close();
+    binary got;
+    string rc = governed(sub () { got = draw(); });
+    if (rc =~ /^CAIRO-LIMIT-ERROR: .*more than 512 MB of memory/) {
+        return 'refused';
+    }
+    return rc != 'ok' ? rc : got == good ? 'complete' : 'another picture';
+};
+# the least memory that is enough, in kB
+int low = 8192;
+int high = 262144;
+while (high - low > 16) {
+    int size = (low + high) / 2;
+    if (at(size) == 'complete') {
+        high = size;
+    } else {
+        low = size;
+    }
+}
+# near it, a part of the calls can get less than they need
+hash<string, bool> all;
+for (int size = high - 1024; size <= high + 128; size += 32) {
+    for (int i = 0; i < 4; ++i) {
+        all{at(size)} = True;
+    }
+}
+printf('%s\n', foldl $1 + ', ' + $2, sort(keys all));
+");
+            assertEq("complete, refused", rv);
+        }
+    }
+
+    private testNoMemory() {
+        if (!text || system("cc --version > /dev/null 2>&1")) {
+            testSkip("the system has no font, or no C compiler");
+        }
+        string library = dir + "/no-memory.so";
+        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -fno-builtin -shared -fPIC "
+            "'%s/no-memory-fixture.c' -o '%s' -ldl", get_script_dir(), library)));
+        # the program ends if one of them fails once, no matter what the libraries would do without that memory
+        string form = "export LD_PRELOAD='" + library + "' $(cat '" + dir + "/call'); exec '" + modules
+            + "/qore-cairo-svg'\n";
+        string rv = other(form, "binary doc1 = binary('" + svg(text) + "');
+code<string(string, int)> at = string sub (string function, int call) {
+    File f();
+    f.open2('" + dir + "/call', O_CREAT | O_WRONLY | O_TRUNC);
+    f.write('NO_MEMORY_FUNCTION=' + function + ' NO_MEMORY_CALL=' + call);
+    f.close();
+    return governed(sub () {
+        new CairoSvgReader(doc1).renderTo(new CairoContext(CairoSurface::createImage(40, 30)));
+    });
+};
+foreach string function in ('malloc', 'calloc', 'realloc', 'mmap') {
+    int refused = 0;
+    # the first call that did not fail anything, as there are not so many
+    *int end;
+    # many of the first calls, and then ever fewer; all of them up to the last one must be refused
+    for (int call = 1; call < 200000; call += 1 + call / 5) {
+        string rc = at(function, call);
+        if (rc == 'ok') {
+            end = end ?? call;
+        } else if (rc !~ /^CAIRO-LIMIT-ERROR: .*more than 512 MB of memory/) {
+            printf('%s %d: %s\n', function, call, rc);
+        } else {
+            ++refused;
+            if (end) {
+                printf('%s: call %d can fail\n', function, end);
+                break;
             }
         }
-        assertGt(0, refused);
+    }
+    printf('%s %y\n', function, refused > 3);
+}
+printf('%s\n', at('none', 1));
+");
+        assertEq("malloc True\ncalloc True\nrealloc True\nmmap True\nok", rv);
+    }
+
+    private testNoFontFile() {
+        *string font = trim(backquote("fc-match -f '%{file}' sans 2>/dev/null"));
+        if (!text || !font.val() || !is_readable(font)) {
+            testSkip("the system has no font, or no fc-match");
+        }
+        # fontconfig finds the font below this directory, and Cairo looks for the file without it
+        string root = dir + "/root";
+        assertEq(0, system(sprintf("mkdir -p '%s/etc/fonts' '%s/own-fonts' && cp '%s' '%s/own-fonts'", root, root,
+            font, root)));
+        write(root + "/etc/fonts/fonts.conf", "<?xml version=\"1.0\"?><fontconfig><dir>/own-fonts</dir></fontconfig>");
+        on_exit {
+            prefix = "";
+        }
+        prefix = "FONTCONFIG_SYSROOT='" + root + "' FONTCONFIG_FILE=/etc/fonts/fonts.conf ";
+        string script = "printf('%s\n', governed(sub () {
+    new CairoSvgReader(binary('" + svg("@") + "')).renderTo(new CairoContext(CairoSurface::createImage(40, 30)));
+}));
+";
+        assertRegex("^CAIRO-LIMIT-ERROR: .*cannot be drawn completely", other(NOTHING, replace(script, "@", text),
+            True));
+        # a document without a text can be drawn
+        assertEq("ok", other(NOTHING, replace(script, "@", ""), True));
     }
 
     #! two programs for a sandbox at the same time, and as many as there are CPUs for all of them
@@ -1083,15 +1186,20 @@ int pid = fork();
 if (!pid) {
     date start = now_us();
     string rc = governed(reader, sm);
-    printf('%s %y\n', rc, now_us() - start < 2s);
+    printf('%s %y\n', rc, now_us() - start < 8s);
     exit(0);
 }
 printf('%s %s\n', q.get(), q.get());
 ";
-        # the third program is that of the child, whose text comes first; the output ends with both processes
-        string program = sprintf("echo + >> '%s'; [ $(/usr/bin/wc -l < '%s') -ge 3 ] || /bin/sleep 3; exit 1\n", log,
-            log);
-        assertRegex("^CAIRO-LIMIT-ERROR.* True\nCAIRO-LIMIT-ERROR", other(program, script));
+        # the third program is that of the child; the others keep their places until it is there, for up to 15 seconds;
+        # the output ends with both processes
+        string program = sprintf("echo + >> '%s'; i=0
+while [ $(/usr/bin/wc -l < '%s') -lt 3 ] && [ $i -lt 150 ]; do /bin/sleep 0.1; i=$((i + 1)); done; exit 1\n", log, log);
+        list<string> lines = other(program, script).split("\n");
+        assertEq(2, lines.size(), lines.join("\n"));
+        map assertRegex("^CAIRO-LIMIT-ERROR", $1), lines;
+        # the line of the child says if it did not have to wait
+        assertEq(("True",), (map (split(" ", $1)).last(), lines, $1 =~ / (True|False)$/), lines.join("\n"));
 
         # processes that are made meanwhile do not keep an answer from its end
         script = "Counter c(4);

@@ -31,12 +31,16 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <netinet/in.h>
 #include <unistd.h>
 
@@ -73,14 +77,35 @@ struct __attribute__((packed)) PathBeneathAttr {
 #endif
 
 #ifdef CAIRO_SVG_ARCH
-//! The system calls that fail: a document needs no socket, no other program and no other process
-/** io_uring_setup() is one of them as its requests do not pass this filter.
+//! The system calls that fail: a document needs none of them
+/** Those with a number are missing in the headers of older systems; their numbers are the same on both architectures.
 */
 const uint32_t refused_calls[] = {
-    __NR_socket, __NR_connect, __NR_execve, __NR_execveat, __NR_kill, __NR_tkill, __NR_rt_sigqueueinfo,
-    __NR_rt_tgsigqueueinfo, __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev, __NR_unshare, __NR_setns,
-    424 /* pidfd_send_signal */, 425 /* io_uring_setup */, 434 /* pidfd_open */, 438 /* pidfd_getfd */,
+    // sockets
+    __NR_socket, __NR_connect,
+    // other programs and processes
+    __NR_execve, __NR_execveat, __NR_kill, __NR_tkill, __NR_rt_sigqueueinfo, __NR_rt_tgsigqueueinfo, __NR_ptrace,
+    __NR_process_vm_readv, __NR_process_vm_writev, __NR_unshare, __NR_setns, 424 /* pidfd_send_signal */,
+    434 /* pidfd_open */, 438 /* pidfd_getfd */, 440 /* process_madvise */, 448 /* process_mrelease */,
+    // how other processes run
+    __NR_setpriority, __NR_ioprio_set, __NR_sched_setaffinity, __NR_sched_setattr, __NR_sched_setparam,
+    __NR_sched_setscheduler, __NR_migrate_pages, __NR_move_pages,
+    // the size, the rights, the times and the attributes of files; Landlock does not know all of them
+    __NR_truncate, __NR_fchmod, __NR_fchmodat, 452 /* fchmodat2 */, __NR_fchown, __NR_fchownat, __NR_utimensat,
+    __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,
+    463 /* setxattrat */, 466 /* removexattrat */, 469 /* file_setattr */, __NR_ioctl,
+    // what the processes of a user share
+    __NR_shmget, __NR_shmat, __NR_shmctl, __NR_msgget, __NR_msgsnd, __NR_msgrcv, __NR_msgctl, __NR_semget, __NR_semop,
+    __NR_semtimedop, __NR_semctl, __NR_mq_open, __NR_mq_unlink, __NR_add_key, __NR_request_key, __NR_keyctl,
+    // the requests of io_uring do not pass this filter
+    425 /* io_uring_setup */,
+#ifdef __x86_64__
+    __NR_fork, __NR_vfork, __NR_chmod, __NR_chown, __NR_lchown, __NR_utime, __NR_utimes, __NR_futimesat,
+#endif
 };
+
+//! It fails as if the kernel did not have it, as its arguments cannot be seen here; clone() is used instead
+constexpr uint32_t SysClone3 = 435;
 
 //! Those that fail for another process: the argument with its ID can be the own one, or 0
 const uint32_t own_calls[] = {__NR_tgkill, __NR_prlimit64};
@@ -102,6 +127,14 @@ bool set_calls() {
         code.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, call, 0, 1));
         code.push_back(BPF_STMT(BPF_RET | BPF_K, refuse));
     }
+    code.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SysClone3, 0, 1));
+    code.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS));
+    // only a new thread; the flags are the first argument on both architectures
+    code.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 4));
+    code.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[0])));
+    code.push_back(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0));
+    code.push_back(BPF_STMT(BPF_RET | BPF_K, refuse));
+    code.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     for (uint32_t call : own_calls) {
         // the kernel takes the lower half of the argument as the ID
         code.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, call, 0, 5));
@@ -115,25 +148,73 @@ bool set_calls() {
     sock_fprog prog = {static_cast<unsigned short>(code.size()), code.data()};
     return !prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
 }
+
+//! Returns true if a call failed with the given error
+bool failed(long rc, int err) {
+    return rc < 0 && errno == err;
+}
+
+//! Returns true if a call that would make a new process fails with the given error
+bool no_process(long rc, int err) {
+    if (!rc) {
+        // this is the new process
+        _exit(0);
+    }
+    return failed(rc, err);
+}
+
+//! Tries all calls that must fail, and those that must not
+bool test_calls() {
+    // the arguments do nothing if a call is not refused
+    for (uint32_t call : refused_calls) {
+        if (!no_process(syscall(call, -1L, -1L, -1L, -1L, -1L, -1L), EPERM)) {
+            return false;
+        }
+    }
+    // some of them once more by name, so that one that is missing in the list is noticed
+    char* const none[] = {nullptr};
+    const char* path = "/nonexistent";
+    struct rlimit rl;
+    return no_process(fork(), EPERM) && failed(chmod(path, 0600), EPERM) && failed(fchmod(-1, 0600), EPERM)
+        && failed(chown(path, 0, 0), EPERM) && failed(fchown(-1, 0, 0), EPERM)
+        && failed(utimensat(AT_FDCWD, path, nullptr, 0), EPERM)
+        && failed(setxattr(path, "user.a", "", 0, 0), EPERM) && failed(removexattr(path, "user.a"), EPERM)
+        && failed(truncate(path, 0), EPERM) && failed(setpriority(PRIO_PROCESS, getppid(), 20), EPERM)
+        && failed(sched_setaffinity(getppid(), 0, nullptr), EPERM) && failed(shmget(IPC_PRIVATE, 0, 0), EPERM)
+        && failed(socket(AF_INET, SOCK_STREAM, 0), EPERM) && failed(connect(-1, nullptr, 0), EPERM)
+        && failed(execve(path, none, none), EPERM) && failed(kill(getppid(), 0), EPERM)
+#ifdef __x86_64__
+        && no_process(syscall(__NR_fork), EPERM) && no_process(syscall(__NR_vfork), EPERM)
+#endif
+        && no_process(syscall(__NR_clone, SIGCHLD, 0, 0, 0, 0), EPERM)
+        && no_process(syscall(SysClone3, nullptr, 0), ENOSYS)
+        // an invalid thread: it is not refused here
+        && failed(syscall(__NR_clone, CLONE_THREAD, 0, 0, 0, 0), EINVAL)
+        && failed(syscall(__NR_tgkill, getppid(), getppid(), 0), EPERM)
+        && !syscall(__NR_tgkill, getpid(), getpid(), 0)
+        && failed(prlimit(getppid(), RLIMIT_CORE, nullptr, &rl), EPERM) && !prlimit(0, RLIMIT_CORE, nullptr, &rl);
+}
 #else
 bool set_calls() {
     return false;
 }
+
+bool test_calls() {
+    return false;
+}
 #endif
 
-//! Returns true if the file cannot be opened because the program has no right to
+//! Returns true if the file cannot be opened
+/** This is also so if the system does not have the file, or does not show the process: that is no sign that the fence
+    is missing.
+*/
 bool refuses(const std::string& path) {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         close(fd);
         return false;
     }
-    return errno == EACCES;
-}
-
-//! Returns true if a call failed with the given error
-bool failed(long rc, int err) {
-    return rc < 0 && errno == err;
+    return errno == EACCES || errno == EPERM || errno == ENOENT;
 }
 } // namespace
 
@@ -194,20 +275,18 @@ uint32_t CairoSvgFences::set() const {
 
 uint32_t CairoSvgFences::test(uint32_t fences) {
     const std::string parent = "/proc/" + std::to_string(getppid());
-    if ((fences & CSF_FILES) && !(refuses("/") && refuses("/proc/self/environ") && refuses(parent + "/environ")
+    // the root directory exists on each system
+    int root = open("/", O_RDONLY | O_CLOEXEC);
+    if (root >= 0) {
+        close(root);
+        fences &= ~CSF_FILES;
+    }
+    if ((fences & CSF_FILES) && !(refuses("/proc/self/environ") && refuses(parent + "/environ")
             && refuses(parent + "/mem") && refuses("/etc/hosts"))) {
         fences &= ~CSF_FILES;
     }
     if (fences & CSF_CALLS) {
-        char* const none[] = {nullptr};
-        struct rlimit rl;
-        if (!(failed(socket(AF_INET, SOCK_STREAM, 0), EPERM) && failed(connect(-1, nullptr, 0), EPERM)
-                && failed(execve("/nonexistent", none, none), EPERM) && failed(kill(getppid(), 0), EPERM)
-                && failed(syscall(SYS_tgkill, getppid(), getppid(), 0), EPERM)
-                && !syscall(SYS_tgkill, getpid(), getpid(), 0)
-                && failed(syscall(SYS_ptrace, 16 /* PTRACE_ATTACH */, getppid(), 0, 0), EPERM)
-                && failed(prlimit(getppid(), RLIMIT_CORE, nullptr, &rl), EPERM)
-                && !prlimit(0, RLIMIT_CORE, nullptr, &rl))) {
+        if (!test_calls()) {
             fences &= ~CSF_CALLS;
         }
     } else if (fences & CSF_NETWORK) {
@@ -218,7 +297,7 @@ uint32_t CairoSvgFences::test(uint32_t fences) {
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             addr.sin_port = htons(9);
-            if (!failed(connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), EACCES)) {
+            if (!connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) || errno != EACCES) {
                 fences &= ~CSF_NETWORK;
             }
             close(fd);
