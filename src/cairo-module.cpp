@@ -41,7 +41,7 @@ QoreNamespace CairoNs("Qore::Cairo");
 
 extern "C" DLLEXPORT void cairo_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "cairo";
-    mod_info.version = "1.0.0";
+    mod_info.version = PACKAGE_VERSION;
     mod_info.desc = "Qore Cairo module for vector graphics (SVG, PDF, PostScript, EPS)";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://github.com/qoretechnologies/module-cairo";
