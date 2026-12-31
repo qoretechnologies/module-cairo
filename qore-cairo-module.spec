@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-cairo-module
-Version: 1.0.0
+Version: 1.0.1
 Release: 1%{?dist}
 Summary: Vector graphics and rendering providers for Qore
 License: MIT
