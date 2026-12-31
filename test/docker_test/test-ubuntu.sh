@@ -37,6 +37,10 @@ cmake .. -DCMAKE_BUILD_TYPE=debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX} -DENA
 make -j${MAKE_JOBS}
 make install
 
+# build documentation
+echo && echo "-- building docs --"
+make -j${MAKE_JOBS} docs
+
 # Verify that source-owned provider presentation catalogs match this checkout.
 ${MODULE_SRC_DIR}/test/docker_test/check-i18n.sh
 
