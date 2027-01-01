@@ -526,6 +526,13 @@ class SvgChildTest inherits QUnit::Test {
             "width=\"40\" height=\"50%\"": (40.0, 75.0),
             "width=\"2em\" height=\"50%\"": (24.0, 75.0),
             "width=\"2ex\" height=\"50%\"": (12.0, 75.0),
+            # with the size of the font
+            "width=\"2em\" height=\"50%\" font-size=\"20\"": (40.0, 75.0),
+            "width=\"50%\" height=\"2ex\" font-size=\"20\"": (150.0, 20.0),
+            "width=\"2em\" height=\"50%\" style=\"font-size: 15pt\" viewBox=\"0 0 200 100\"": (40.0, 50.0),
+            "width=\"2em\" font-size=\"150%\" viewBox=\"0 0 200 100\"": (36.0, 18.0),
+            "height=\"2em\" font-size=\"2em\" viewBox=\"0 0 200 100\"": (96.0, 48.0),
+            "style=\"width: 2em; height: 50%; font-size: 20px\"": (40.0, 75.0),
             # no size
             "": (300.0, 150.0),
             "viewBox=\"0 0 200 100\"": (200.0, 100.0),
@@ -551,6 +558,27 @@ class SvgChildTest inherits QUnit::Test {
                 remove got;
                 assertEq("ok", governed(c), i.key);
                 check(i.value, got, i.key);
+            }
+        }
+
+        # the document is not changed when its size is found
+        string content = "<rect width=\"50%\" height=\"50%\"/><rect x=\"1em\" y=\"1em\" width=\"1em\" height=\"1em\"/>"
+            "<svg x=\"50%\" width=\"50%\" height=\"1em\"><rect width=\"100%\" height=\"100%\" opacity=\"0.5\"/></svg>";
+        code<binary(string)> picture = binary sub (string size) {
+            return draw("<svg xmlns=\"http://www.w3.org/2000/svg\" font-size=\"10\" viewBox=\"0 0 40 30\" " + size + ">"
+                + content + "</svg>");
+        };
+        foreach hash<auto> i in ({
+            "width=\"4em\" height=\"50%\"": "width=\"40\" height=\"15\"",
+            "width=\"50%\" height=\"1.5em\"": "width=\"20\" height=\"15\"",
+        }.pairIterator()) {
+            string size = i.key;
+            binary same = picture(i.value);
+            assertEq(same, picture(size), size);
+            if (fences) {
+                binary got;
+                assertEq("ok", governed(sub () { got = picture(size); }), size);
+                assertEq(same, got, size);
             }
         }
 
@@ -665,6 +693,16 @@ class SvgChildTest inherits QUnit::Test {
             assertRegex("^SANDBOX", governed(c, sm));
             assertLt(8, (now_us() - start).durationSeconds());
         });
+    }
+
+    #! returns false if the process has ended, also if no other one has collected it
+    private static bool isRunning(string pid) {
+        try {
+            string stat = ReadOnlyFile::readTextFile("/proc/" + pid + "/stat");
+            return !inlist((stat =~ x/\) (.)/)[0], ("Z", "X"));
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
     }
 
     #! returns true if the program has had CPU time for more than 100 ms
@@ -834,10 +872,10 @@ governed(sub () { new CairoSvgReader(doc).renderTo(new CairoContext(CairoSurface
         kill(pid.toInt(), SIGKILL);
         # it would need 10 seconds of CPU time
         end = now_us() + 3s;
-        while (is_dir("/proc/" + child) && now_us() < end) {
+        while (isRunning(child) && now_us() < end) {
             usleep(1ms);
         }
-        assertFalse(is_dir("/proc/" + child));
+        assertFalse(isRunning(child));
     }
 
     #! a text is not left out without an error if there is not enough memory for its font

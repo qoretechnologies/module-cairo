@@ -60,10 +60,10 @@
 
 namespace {
 //! Set if a library reports a problem, such as a font that could not be loaded: a part of the result is missing then
-volatile bool incomplete = false;
+std::atomic<bool> incomplete{false};
 
-//! The fences that stand
-uint32_t fences = 0;
+//! The fences that stand; the thread that writes the answer reads it
+std::atomic<uint32_t> fences{0};
 
 //! Set by the thread that writes the answer
 std::atomic<bool> answered{false};
