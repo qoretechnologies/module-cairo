@@ -488,6 +488,7 @@ int CairoSvgChild::run(CairoSvgRequest& request, const void* document, size_t si
     strncpy(request.version, QORE_CAIRO_VERSION, sizeof(request.version) - 1);
     request.document_size = size;
     request.memory = memory;
+    request.caller = static_cast<int32_t>(getpid());
 
     uint64_t image_size = request.operation == CSO_DRAW
         ? static_cast<uint64_t>(request.image_width) * static_cast<uint64_t>(request.image_height) * 4 : 0;

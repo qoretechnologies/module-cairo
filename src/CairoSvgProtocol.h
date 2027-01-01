@@ -115,6 +115,9 @@ struct CairoSvgRequest {
     //! the size of the image
     int32_t image_width;
     int32_t image_height;
+    //! the process that sends the request and has started the program
+    int32_t caller;
+    int32_t unused;
 };
 
 struct CairoSvgAnswer {

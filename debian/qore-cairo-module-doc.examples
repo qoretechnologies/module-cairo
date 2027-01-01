@@ -1,1 +1,2 @@
 test/*.qtest
+test/no-memory-fixture.c

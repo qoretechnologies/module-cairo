@@ -25,12 +25,13 @@
 */
 
 #include "CairoSvgReader.h"
-#include "CairoSvgSize.h"
 #include "CairoContext.h"
 #include "CairoSurface.h"
 #include "cairo-module.h"
 
 #ifdef HAVE_RSVG
+
+#include "CairoSvgSize.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>

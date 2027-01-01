@@ -44,6 +44,7 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
+#include <dirent.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -136,17 +137,41 @@ bool set_limit(Resource resource, rlim_t soft, rlim_t hard) {
 }
 
 //! Closes what another thread of the caller has opened without a mark that it is not for child processes
-void close_descriptors() {
+/** @return true if none is left
+*/
+bool close_descriptors() {
 #ifdef SYS_close_range
     if (!syscall(SYS_close_range, 3u, ~0u, 0u)) {
-        return;
+        return true;
     }
 #endif
-    struct rlimit rl;
-    int max = !getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 65536 ? static_cast<int>(rl.rlim_cur) : 65536;
-    for (int fd = 3; fd < max; ++fd) {
-        close(fd);
+    // there can be some above the limit, which can have been lowered after they were opened
+    DIR* dir = opendir("/proc/self/fd");
+    if (!dir) {
+        return false;
     }
+    int own = dirfd(dir);
+    bool rv = false;
+    while (true) {
+        errno = 0;
+        const struct dirent* entry = readdir(dir);
+        if (!entry) {
+            // the list has at least the directory itself
+            rv = rv && !errno;
+            break;
+        }
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        int fd = atoi(entry->d_name);
+        if (fd == own) {
+            rv = true;
+        } else if (fd > STDERR_FILENO) {
+            close(fd);
+        }
+    }
+    closedir(dir);
+    return rv;
 }
 
 bool limit_process(const CairoSvgRequest& request) {
@@ -255,6 +280,10 @@ int run() {
     if (!check_request(request)) {
         return answer(CSS_REQUEST);
     }
+    // if the caller had ended before this program asked for the signal, there is none
+    if (getppid() != request.caller) {
+        return answer(CSS_REQUEST);
+    }
     if (!limit_process(request)) {
         return answer(CSS_LIMITS);
     }
@@ -304,13 +333,15 @@ void cairo_svg_no_memory() {
 }
 
 int main() {
-    // it ends with the thread that has started it and waits for it; if that is gone already, the read below ends it
-    prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
-    close_descriptors();
+    // it ends with the thread that has started it and waits for it; run() finds out if that is gone already
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)) {
+        return 1;
+    }
+    bool closed = close_descriptors();
     if (chdir("/")) {
         return 1;
     }
-    int rc = run();
+    int rc = closed ? run() : answer(CSS_LIMITS);
     // no destructors and no handlers: the answer has been written, and the kernel frees the rest
     _exit(rc);
 }

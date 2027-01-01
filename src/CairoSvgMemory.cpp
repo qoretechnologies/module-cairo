@@ -32,6 +32,10 @@
     another error.
 */
 
+// both mmap() and mmap64() are defined below: mmap() must not be another name of mmap64() here
+#undef _FILE_OFFSET_BITS
+#undef _TIME_BITS
+
 #include "CairoSvgMemory.h"
 
 #include <dlfcn.h>
@@ -82,10 +86,21 @@ NextFunction<void* (*)(void*, size_t)> next_realloc("realloc");
 NextFunction<void* (*)(size_t, size_t)> next_aligned_alloc("aligned_alloc");
 NextFunction<int (*)(void**, size_t, size_t)> next_posix_memalign("posix_memalign");
 NextFunction<void* (*)(void*, size_t, int, int, int, off_t)> next_mmap("mmap");
+#ifdef __GLIBC__
+NextFunction<void* (*)(void*, size_t, int, int, int, off64_t)> next_mmap64("mmap64");
+#endif
 
 //! Returns the address, or ends the program if there is none for a reason other than an argument that is not valid
 void* check(void* p) {
     if (!p && errno != EINVAL) {
+        cairo_svg_no_memory();
+    }
+    return p;
+}
+
+//! The same for the address of a mapping
+void* check_mapping(void* p) {
+    if (p == MAP_FAILED && errno == ENOMEM) {
         cairo_svg_no_memory();
     }
     return p;
@@ -133,18 +148,13 @@ int posix_memalign(void** p, size_t alignment, size_t size) CAIRO_SVG_NOEXCEPT {
 
 // fonts and what fontconfig knows about them are mapped
 void* mmap(void* addr, size_t size, int prot, int flags, int fd, off_t offset) CAIRO_SVG_NOEXCEPT {
-    void* rv = next_mmap.get()(addr, size, prot, flags, fd, offset);
-    if (rv == MAP_FAILED && errno == ENOMEM) {
-        cairo_svg_no_memory();
-    }
-    return rv;
+    return check_mapping(next_mmap.get()(addr, size, prot, flags, fd, offset));
 }
 
 #ifdef __GLIBC__
-static_assert(sizeof(off_t) == sizeof(off64_t), "both functions are the same");
-
+// off_t can have 32 bits
 void* mmap64(void* addr, size_t size, int prot, int flags, int fd, off64_t offset) CAIRO_SVG_NOEXCEPT {
-    return mmap(addr, size, prot, flags, fd, offset);
+    return check_mapping(next_mmap64.get()(addr, size, prot, flags, fd, offset));
 }
 #endif
 }

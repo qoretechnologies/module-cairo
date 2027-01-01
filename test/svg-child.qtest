@@ -106,6 +106,8 @@ class SvgChildTest inherits QUnit::Test {
             addTestCase("number of programs", \testPlaces());
             addTestCase("other answers", \testAnswers());
             addTestCase("no program", \testNoProgram());
+            addTestCase("another parent", \testParent());
+            addTestCase("descriptors with an older kernel", \testDescriptors());
             addTestCase("beside other processes", \testProcesses());
             addTestCase("fences", \testFences());
             addTestCase("sandboxes together", \testNested());
@@ -893,13 +895,32 @@ printf('%s\n', foldl $1 + ', ' + $2, sort(keys all));
         }
     }
 
+    #! builds the library that changes what the C library does for the program; returns its path
+    private string buildFixture() {
+        string rv = dir + "/no-memory.so";
+        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -fno-builtin -shared -fPIC "
+            "'%s/no-memory-fixture.c' -o '%s' -ldl", get_script_dir(), rv)));
+        return rv;
+    }
+
+    #! returns the number of CPUs that this process can use, as the module counts them
+    /** The program "nproc" can also count the CPU time that a container has.
+    */
+    private static int getCpus() {
+        *list<*string> cpus = (ReadOnlyFile::readTextFile("/proc/self/status") =~ x/Cpus_allowed_list:\s*(\S+)/);
+        int rv = 0;
+        foreach string range in (cpus[0].split(",")) {
+            list<string> ends = range.split("-");
+            rv += ends.last().toInt() - ends[0].toInt() + 1;
+        }
+        return rv;
+    }
+
     private testNoMemory() {
         if (!text || system("cc --version > /dev/null 2>&1")) {
             testSkip("the system has no font, or no C compiler");
         }
-        string library = dir + "/no-memory.so";
-        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -fno-builtin -shared -fPIC "
-            "'%s/no-memory-fixture.c' -o '%s' -ldl", get_script_dir(), library)));
+        string library = buildFixture();
         # the program ends if one of them fails once, no matter what the libraries would do without that memory
         string form = "export LD_PRELOAD='" + library + "' $(cat '" + dir + "/call'); exec '" + modules
             + "/qore-cairo-svg'\n";
@@ -932,11 +953,14 @@ foreach string function in ('malloc', 'calloc', 'realloc', 'mmap') {
             }
         }
     }
-    printf('%s %y\n', function, refused > 3);
+    # a system can need mmap() for very few files
+    int needed = function == 'mmap' ? 1 : 4;
+    printf('%s %s\n', function, refused >= needed ? 'refused'
+        : sprintf('%d refused, call %y is the first that did not fail anything', refused, end));
 }
 printf('%s\n', at('none', 1));
 ");
-        assertEq("malloc True\ncalloc True\nrealloc True\nmmap True\nok", rv);
+        assertEq("malloc refused\ncalloc refused\nrealloc refused\nmmap refused\nok", rv);
     }
 
     private testNoFontFile() {
@@ -994,9 +1018,9 @@ printf('done\n');
             }
             return highest;
         };
-        assertEq(2, most(1));
         # there can be fewer CPUs
-        int cpus = backquote("nproc").toInt();
+        int cpus = getCpus();
+        assertEq(min(cpus, 2), most(1));
         int four = most(4);
         assertGe(min(cpus, 3), four);
         assertLe(min(cpus, 8), four);
@@ -1046,44 +1070,53 @@ printf('%d\n', count() - fds);
 ";
         # the bytes of the size, the image and the version for an answer that would be right
         string version = get_module_hash().cairo.version;
-        code<string(string, string, int, string)> answer = string sub (string magic, string number, int status,
+        binary program = ReadOnlyFile::readBinaryFile(modules + "/qore-cairo-svg");
+        # the sixth byte of an ELF file is 1 for little-endian
+        bool little = program.toHex().substr(10, 2) == "01";
+        # a number in the byte order of the host, as the program "printf" reads it
+        code<string(int, int)> num = string sub (int value, int size) {
+            list<string> bytes = map sprintf("\\%03o", (value >> (8 * $1)) & 0xff), xrange(size);
+            return (little ? bytes : reverse(bytes)).join("");
+        };
+        code<string(int, string, int, string)> answer = string sub (int magic, string number, int status,
                 string rest) {
-            return sprintf("printf '%s\\%03o\\000\\000\\000%s%s'; %s\n", magic, status, number,
+            return sprintf("printf '%s%s%s%s'; %s\n", num(magic, 4), num(status, 4), number,
                 strmul("\\000", 24 - number.size()), rest);
         };
+        int magic_ok = 0x43535631;
         string zero32 = "printf '" + strmul("\\000", 32) + "'; ";
-        # no image, and the fence for files
-        string none = "printf '" + strmul("\\000", 8) + "\\001" + strmul("\\000", 7) + "'";
+        # the size of the image, and the fences: the first bit is the one for files
+        code<string(int, int)> end = string sub (int image, int fences) {
+            return sprintf("printf '%s%s%s'", num(image, 8), num(fences, 4), num(0, 4));
+        };
+        string none = end(0, 1);
         hash<string, list<string>> rows = {
-            "right": (answer("1VSC", version, 0, zero32 + none), "^ok\\n0$"),
+            "right": (answer(magic_ok, version, 0, zero32 + none), "^ok\\n0$"),
             "nothing": ("exit 0\n", "^CAIRO-LIMIT-ERROR.*\\n0$"),
             "CPU time": ("kill -s XCPU $$\n", "^CAIRO-LIMIT-ERROR: .*it needs more than 10 seconds\\n0$"),
             "another signal": ("kill -s KILL $$\n", "^CAIRO-LIMIT-ERROR: .*more than 512 MB.*\\n0$"),
-            "short": ("printf 1VSC\n", "^CAIRO-LIMIT-ERROR.*\\n0$"),
-            "other start": (answer("2VSC", version, 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
-            "other version": (answer("1VSC", "0.9.0", 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
-            "more": (answer("1VSC", version, 0, zero32 + none + "; printf x"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
-            "an image": (answer("1VSC", version, 0, zero32 + "printf '\\001" + strmul("\\000", 7)
-                + "\\001" + strmul("\\000", 7) + "'; printf x"),
+            "short": ("printf '" + num(magic_ok, 4) + "'\n", "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "other start": (answer(magic_ok + 1, version, 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "other version": (answer(magic_ok, "0.9.0", 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "more": (answer(magic_ok, version, 0, zero32 + none + "; printf x"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "an image": (answer(magic_ok, version, 0, zero32 + end(1, 1) + "; printf x"),
                 "^CAIRO-ERROR: .*does not fit.*\\n0$"),
-            "not a number": (answer("1VSC", version, 0, "printf '" + strmul("\\377", 32) + "'; " + none),
+            "not a number": (answer(magic_ok, version, 0, "printf '" + strmul("\\377", 32) + "'; " + none),
                 "^CAIRO-ERROR: .*does not fit.*\\n0$"),
-            "error code": (answer("1VSC", version, 0, zero32 + none + "; exit 3"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
-            "unknown status": (answer("1VSC", version, 99, zero32 + none), "^CAIRO-LIMIT-ERROR.*\\n0$"),
-            "no fence": (answer("1VSC", version, 0, zero32 + "printf '" + strmul("\\000", 16) + "'"),
+            "error code": (answer(magic_ok, version, 0, zero32 + none + "; exit 3"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "unknown status": (answer(magic_ok, version, 99, zero32 + none), "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "no fence": (answer(magic_ok, version, 0, zero32 + end(0, 0)),
                 "^CAIRO-ERROR: .*does not fit.*\\n0$"),
-            "other fences": (answer("1VSC", version, 0, zero32 + "printf '" + strmul("\\000", 8) + "\\006"
-                + strmul("\\000", 7) + "'"), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
-            "no Landlock": (answer("1VSC", version, 7, zero32 + "printf '" + strmul("\\000", 16) + "'"),
+            "other fences": (answer(magic_ok, version, 0, zero32 + end(0, 6)), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "no Landlock": (answer(magic_ok, version, 7, zero32 + end(0, 0)),
                 "^CAIRO-LIMIT-ERROR: .*does not offer Landlock.*\\n0$"),
-            "document": (answer("1VSC", version, 3, zero32 + none), "^CAIRO-ERROR: .*cannot be read\\n0$"),
+            "document": (answer(magic_ok, version, 3, zero32 + none), "^CAIRO-ERROR: .*cannot be read\\n0$"),
         };
         foreach hash<auto> i in (rows.pairIterator()) {
             assertRegex(i.value[1], other(i.value[0], script), i.key);
         }
         # the real program of another version refuses the request, and so does the module its answer
         prepare(NOTHING, script);
-        binary program = ReadOnlyFile::readBinaryFile(modules + "/qore-cairo-svg");
         string other_version = program.toHex();
         string mark = binary(version).toHex() + "00";
         assertGe(0, other_version.find(mark));
@@ -1109,7 +1142,8 @@ printf('%d\n', count() - fds);
     private testProcesses() {
         # another process does not get the socket
         string log = dir + "/started";
-        string script = "string list = 'ls -l /proc/self/fd | grep -c socket:';
+        # the "ls" of BusyBox has an error for its own handle of the directory
+        string script = "string list = 'ls -l /proc/self/fd 2>/dev/null | grep -c socket:';
 string before = backquote(list);
 Queue q();
 background sub () { q.push(governed(reader)); }();
@@ -1151,6 +1185,25 @@ printf('%y\n', before == during);
                 assertTrue(q.get());
             }
         });
+    }
+
+    #! the program reads no document if another process has started it than the one that sends the request
+    private testParent() {
+        string script = "printf('%s\n', governed(reader));";
+        string program = modules + "/qore-cairo-svg";
+        assertEq("ok", other("exec '" + program + "'\n", script));
+        assertRegex("^CAIRO-ERROR: .*does not fit", other("'" + program + "'\nexit $?\n", script));
+    }
+
+    #! the program has no descriptor of the caller, also if the kernel has no close_range()
+    private testDescriptors() {
+        if (system("cc --version > /dev/null 2>&1")) {
+            testSkip("the system has no C compiler");
+        }
+        string file = dir + "/descriptors";
+        assertEq("ok", other("export LD_PRELOAD='" + buildFixture() + "' OPEN_DESCRIPTORS='" + file + "'; exec '"
+            + modules + "/qore-cairo-svg'\n", "printf('%s\n', governed(reader));"));
+        assertEq("0", ReadOnlyFile::readTextFile(file));
     }
 
     #! the program has tried that it cannot open other files, use the network or reach another process
@@ -1209,16 +1262,18 @@ printf('\n');
         code<int(string)> most = int sub (string managers) {
             return run_all(sprintf(form, managers));
         };
+        int cpus = getCpus();
+        int two = min(cpus, 2);
         # one sandbox, whether it is the outer or the inner one, or the same twice
-        assertEq(2, most("one, others[i]"));
-        assertEq(2, most("others[i], one"));
-        assertEq(2, most("one, one"));
+        assertEq(two, most("one, others[i]"));
+        assertEq(two, most("others[i], one"));
+        assertEq(two, most("one, one"));
         # also if it was made after the others
-        assertEq(2, most("others[i], last"));
+        assertEq(two, most("others[i], last"));
         # none that is the same
-        assertGe(min(backquote("nproc").toInt(), 3), most("others[i], others[5 - i]"));
+        assertGe(min(cpus, 3), most("others[i], others[5 - i]"));
         # a Program that sandboxed code has created keeps its sandbox, also without the Program of that code
-        assertEq(2, run_all("Program outer(PO_NEW_STYLE);
+        assertEq(two, run_all("Program outer(PO_NEW_STYLE);
 outer.setSandboxManager(new SandboxManager());
 outer.parse(\"Program sub get() {
     Program p(PO_NEW_STYLE);
