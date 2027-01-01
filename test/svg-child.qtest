@@ -1,0 +1,1405 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    SVG documents under a sandbox, which are used in a process of their own
+
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires cairo
+
+%exec-class SvgChildTest
+
+#! Tests SVG documents under a sandbox: they are read, measured and drawn by the program qore-cairo-svg
+/** Some rows use a copy of the module with another program in its place, which is a small shell script: it writes down
+    what it gets, or answers something else.  They run in a process of their own.
+*/
+class SvgChildTest inherits QUnit::Test {
+    private {
+        const MiB = 1024 * 1024;
+        const Limit = "CAIRO-LIMIT-ERROR";
+        const Text = "<text x=\"2\" y=\"25\" font-size=\"10\" font-family=\"sans\">Ab</text>";
+
+        string dir;
+        #! the directory with the module
+        string modules;
+        #! empty if the system has no font: librsvg draws other pictures each time then
+        string text = "";
+        #! what the system offers
+        *list<string> fences;
+        #! why SVG documents cannot be used under a sandbox here
+        string refusal = "";
+        #! what a script is started with
+        string prefix = "";
+    }
+
+    constructor() : Test("svg-child", "1.0") {
+        TmpDir tmp("cairo-svg-");
+        dir = tmp.path;
+        # without links, as the module finds the program beside itself
+        modules = dirname(realpath(get_module_hash().cairo.filename));
+
+        try {
+            fences = CairoSvgReader::getSandboxFences();
+        } catch (hash<ExceptionInfo> ex) {
+            refusal = ex.err + ": " + ex.desc;
+            # every other error is one, and so is this one with Landlock in the kernel
+            string path = "/sys/kernel/security/lsm";
+            if (refusal !~ /^MISSING-FEATURE-ERROR|on this platform|does not offer Landlock/
+                || (refusal =~ /Landlock/ && is_readable(path)
+                && inlist("landlock", trim(ReadOnlyFile::readTextFile(path)).split(",")))) {
+                rethrow;
+            }
+        }
+        if (CairoSvgReader::isAvailable()) {
+            addTestCase("units", \testUnits());
+        }
+        if (!fences) {
+            addTestCase("other systems", \testOther());
+        } else {
+            binary first = draw(svg(Text));
+            if (first == draw(svg(Text)) && first != image().writeToPngData()) {
+                text = Text;
+            }
+            addTestCase("the same picture", \testSame());
+            addTestCase("pages and recordings", \testPages());
+            addTestCase("only what is seen", \testClip());
+            addTestCase("addresses in a document", \testAddresses());
+            addTestCase("documents that are not valid", \testInvalid());
+            addTestCase("readers of other code", \testLent());
+            addTestCase("files", \testFiles());
+            addTestCase("restricted code", \testRestricted());
+            addTestCase("sizes", \testSizes());
+            addTestCase("memory", \testMemory());
+            addTestCase("time", \testTime());
+            addTestCase("cancel and end", \testCancel());
+            addTestCase("deadline", \testDeadline());
+            addTestCase("end of the caller", \testCallerEnd());
+            addTestCase("fonts", \testFonts());
+            addTestCase("each failed allocation", \testNoMemory());
+            addTestCase("a font that cannot be opened", \testNoFontFile());
+            addTestCase("number of programs", \testPlaces());
+            addTestCase("other answers", \testAnswers());
+            addTestCase("no program", \testNoProgram());
+            addTestCase("another parent", \testParent());
+            addTestCase("descriptors with an older kernel", \testDescriptors());
+            addTestCase("beside other processes", \testProcesses());
+            addTestCase("fences", \testFences());
+            addTestCase("sandboxes together", \testNested());
+            addTestCase("child processes", \testFork());
+        }
+        set_return_value(main());
+    }
+
+    #! returns a document
+    private static string svg(string content, int width = 40, int height = 30) {
+        return sprintf("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" "
+            "width=\"%d\" height=\"%d\">%s</svg>", width, height, content);
+    }
+
+    #! runs the code under a sandbox; returns "ok" or the error
+    private static string governed(code c, *SandboxManager sandbox) {
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sandbox ?? new SandboxManager());
+        string rv;
+        SandboxManager::callGoverned(auto sub () { rv = SvgChildTest::run(c); }, p);
+        return rv;
+    }
+
+    #! runs the code; returns "ok" or the error with its text
+    private static string run(code c) {
+        try {
+            c();
+            return "ok";
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err + ": " + ex.desc;
+        }
+    }
+
+    private static CairoSurface image(int width = 60, int height = 50) {
+        return CairoSurface::createImage(width, height);
+    }
+
+    #! returns a picture of the document as PNG data
+    private static binary draw(string doc, *code setup) {
+        CairoSurface s = image();
+        CairoContext ctx(s);
+        if (setup) {
+            setup(ctx);
+        }
+        new CairoSvgReader(binary(doc)).renderTo(ctx);
+        return s.writeToPngData();
+    }
+
+    #! returns the processes that this one has started and not collected
+    private static list<string> getChildren() {
+        list<string> rv = ();
+        Dir d();
+        d.chdir("/proc/self/task");
+        foreach string tid in (d.listDirs()) {
+            # a thread can end meanwhile
+            try {
+                rv += ReadOnlyFile::readTextFile("/proc/self/task/" + tid + "/children").split(" ");
+            } catch (hash<ExceptionInfo> ex) {
+            }
+        }
+        return select rv, $1.val() && $1 =~ /\d/;
+    }
+
+    #! returns the number of open descriptors, without those that Qore keeps for a thread that can be cancelled
+    private static int getDescriptors() {
+        Dir d();
+        d.chdir("/proc/self/fd");
+        int rv = 0;
+        foreach string fd in (d.list()) {
+            # the one for this list is closed here
+            try {
+                rv += readlink("/proc/self/fd/" + fd) == "anon_inode:[eventfd]" ? 0 : 1;
+            } catch (hash<ExceptionInfo> ex) {
+            }
+        }
+        return rv;
+    }
+
+    #! runs the code and checks that it leaves no process and no descriptor behind
+    private checkLeft(string label, code c) {
+        int fds = getDescriptors();
+        c();
+        assertEq((), getChildren(), label);
+        assertEq(fds, getDescriptors(), label);
+    }
+
+    private testOther() {
+        binary doc = binary(svg(""));
+        code c = sub () { new CairoSvgReader(doc); };
+        if (!CairoSvgReader::isAvailable()) {
+            assertRegex("^MISSING-FEATURE-ERROR", governed(c));
+        } else {
+            # no Linux, a kernel without Landlock, or a Qore library that cannot count for each sandbox
+            assertRegex("^CAIRO-LIMIT-ERROR: .*(on this platform|does not offer Landlock)", governed(c));
+            assertEq(refusal, governed(c));
+            assertEq("ok", run(c));
+        }
+    }
+
+    private testSame() {
+        hash<string, string> docs = {
+            "shapes": svg("<rect x=\"5\" y=\"5\" width=\"20\" height=\"10\" fill=\"red\" opacity=\"0.5\"/>"),
+            "text": svg(text),
+            "filter": svg("<filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter>"
+                "<circle cx=\"20\" cy=\"15\" r=\"8\" filter=\"url(#f)\"/>" + text),
+            "gradient": svg("<linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/>"
+                "<stop offset=\"1\" stop-color=\"blue\"/></linearGradient>"
+                "<rect width=\"40\" height=\"30\" fill=\"url(#g)\"/>"),
+            "image": svg("<image width=\"20\" height=\"20\" xlink:href=\"data:image/png;base64,"
+                + make_base64_string(image(4, 4).writeToPngData()) + "\"/><path d=\"M1 1L30 5L9 28z\"/>"),
+            "size in mm": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8mm\" height=\"5mm\">"
+                "<rect width=\"4mm\" height=\"3mm\"/></svg>",
+            "no size": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 30 20\">"
+                "<rect width=\"9\" height=\"9\"/></svg>",
+        };
+        hash<string, code> setups = {
+            "plain": sub (CairoContext ctx) {},
+            "scaled": sub (CairoContext ctx) { ctx.translate(3.3, 2.7); ctx.scale(1.4, 1.2); },
+            # with other angles, Cairo rounds positions differently in an image that starts at another place
+            "turned": sub (CairoContext ctx) { ctx.translate(35.0, 5.0); ctx.rotate(M_PI / 2.0); },
+            "clipped": sub (CairoContext ctx) { ctx.rectangle(7.0, 6.0, 12.0, 14.0); ctx.clip(); },
+        };
+        foreach hash<auto> doc in (docs.pairIterator()) {
+            foreach hash<auto> setup in (setups.pairIterator()) {
+                string label = doc.key + " " + setup.key;
+                binary expected = draw(doc.value, setup.value);
+                # librsvg can leave a part with an opacity out of a turned document, and one is small
+                if (setup.key == "plain" && (doc.key != "text" || text)) {
+                    assertNeq(image().writeToPngData(), expected, label);
+                }
+                binary got;
+                assertEq("ok", governed(sub () { got = draw(doc.value, setup.value); }), label);
+                assertEq(expected, got, label);
+            }
+            CairoSvgReader r(binary(doc.value));
+            list<auto> got;
+            code c = sub () {
+                CairoSvgReader r0(binary(doc.value));
+                got = (r0.getWidth(), r0.getHeight(), r0.getDimensions(), r0.getMetadata(), r0.getInkRect());
+            };
+            assertEq("ok", governed(c), doc.key);
+            assertEq((r.getWidth(), r.getHeight(), r.getDimensions(), r.getMetadata(), r.getInkRect()), got, doc.key);
+        }
+
+        # what was drawn before stays, and so do the settings of the context
+        CairoSurface s = image();
+        CairoContext ctx(s);
+        ctx.setSourceRgb(0.0, 1.0, 0.0);
+        ctx.moveTo(4.0, 5.0);
+        ctx.scale(2.0, 2.0);
+        assertEq("ok", governed(sub () {
+            new CairoSvgReader(binary(svg("<rect width=\"5\" height=\"5\"/>"))).renderTo(ctx);
+        }));
+        assertEq({"x": 2.0, "y": 2.5}, ctx.getCurrentPoint());
+        ctx.rectangle(0.0, 0.0, 3.0, 3.0);
+        ctx.fill();
+        CairoSurface s1 = image();
+        CairoContext ctx1(s1);
+        ctx1.rectangle(0.0, 0.0, 10.0, 10.0);
+        ctx1.fill();
+        ctx1.setSourceRgb(0.0, 1.0, 0.0);
+        ctx1.rectangle(0.0, 0.0, 6.0, 6.0);
+        ctx1.fill();
+        assertEq(s1.writeToPngData(), s.writeToPngData());
+    }
+
+    #! on a page, the document becomes one image
+    private testPages() {
+        string doc = svg("<rect x=\"5\" y=\"5\" width=\"20\" height=\"10\"/>" + text);
+        code<string(bool)> page = string sub (bool sandbox) {
+            CairoSurface s = CairoSurface::createSvgToData(200.0, 100.0);
+            code c = sub () { new CairoSvgReader(binary(doc)).renderTo(new CairoContext(s)); };
+            assertEq("ok", sandbox ? governed(c) : run(c));
+            s.finish();
+            return s.getData().toString();
+        };
+        assertEq(0, (page(False) =~ x/(<image)/g).size());
+        string got = page(True);
+        assertEq(1, (got =~ x/(<image)/g).size());
+        # 300 pixels for each inch
+        assertRegex("<image[^>]* width=\"167\" height=\"125\"", got);
+
+        CairoSurface rec = CairoSurface::createRecording(0.0, 0.0, 60.0, 50.0);
+        assertEq("ok", governed(sub () { new CairoSvgReader(binary(doc)).renderTo(new CairoContext(rec)); }));
+        CairoSurface s = image();
+        CairoContext ctx(s);
+        ctx.setSourceSurface(rec, 0.0, 0.0);
+        ctx.paint();
+        assertNeq(image().writeToPngData(), s.writeToPngData());
+    }
+
+    #! only the part of the document that can be seen needs an image
+    private testClip() {
+        string doc = svg("<rect width=\"30000\" height=\"30000\" fill=\"red\"/>", 40000, 40000);
+        SandboxManager sm();
+        sm.setMemoryLimit(400 * MiB);
+        code c = sub (float x, float y) {
+            CairoContext ctx(image());
+            ctx.translate(x, y);
+            new CairoSvgReader(binary(doc)).renderTo(ctx);
+        };
+        assertEq("ok", governed(sub () { c(0.0, 0.0); }, sm));
+        assertEq("ok", governed(sub () { c(-9000.0, -9000.0); }, sm));
+        # what is outside of the size of the document is not drawn
+        CairoSurface s = image();
+        assertEq("ok", governed(sub () {
+            new CairoSvgReader(binary(svg("<rect width=\"90\" height=\"90\"/>", 9, 7))).renderTo(new CairoContext(s));
+        }));
+        CairoSurface s1 = image();
+        CairoContext ctx1(s1);
+        ctx1.rectangle(0.0, 0.0, 9.0, 7.0);
+        ctx1.fill();
+        assertEq(s1.writeToPngData(), s.writeToPngData());
+        # nothing can be seen
+        assertEq("ok", governed(sub () { c(100.0, 0.0); }, sm));
+        assertEq("ok", governed(sub () { c(-40001.0, 0.0); }, sm));
+        assertEq(0, sm.getMemoryUsage());
+    }
+
+    #! a document cannot name another file
+    private testAddresses() {
+        CairoSurface red = image(20, 20);
+        CairoContext ctx(red);
+        ctx.setSourceRgb(1.0, 0.0, 0.0);
+        ctx.paint();
+        binary png = red.writeToPngData();
+        string path = dir + "/red.png";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(png);
+        f.close();
+        # a reader would wait for the other end of it
+        string fifo = dir + "/fifo";
+        assertEq(0, system("mkfifo '" + fifo + "'"));
+
+        binary nothing_drawn = image().writeToPngData();
+        code<binary(string)> got = binary sub (string content) {
+            binary rv;
+            assertEq("ok", governed(sub () { rv = draw(svg(content)); }), content);
+            return rv;
+        };
+        string form = "<image width=\"20\" height=\"20\" xlink:href=\"%s\"/>";
+        # the same picture in the document itself is drawn
+        assertNeq(nothing_drawn, got(sprintf(form, "data:image/png;base64," + make_base64_string(png))));
+        foreach string file in ((path, fifo)) {
+            foreach string address in ((file, "file://" + file, "file://localhost" + file,
+                    "../../../../../.." + file, "data:image/svg+xml;base64," + make_base64_string(svg(sprintf(form,
+                    "file://" + file))))) {
+                foreach string content in ((sprintf(form, address), sprintf("<image width=\"20\" height=\"20\" "
+                        "href=\"%s\"/>", address), sprintf("<use xlink:href=\"%s#a\"/>", address),
+                        sprintf("<filter id=\"f\"><feImage xlink:href=\"%s\"/></filter>"
+                        "<rect width=\"9\" height=\"9\" filter=\"url(#f)\"/>", address),
+                        sprintf("<style>@import url(\"%s\");</style>", address),
+                        sprintf("<xi:include xmlns:xi=\"http://www.w3.org/2001/XInclude\" href=\"%s\" parse=\"text\"/>",
+                        address))) {
+                    assertEq(nothing_drawn, got(content), content);
+                }
+            }
+        }
+    }
+
+    private testInvalid() {
+        binary doc = binary(svg("<rect width=\"9\" height=\"9\"/>"));
+        # the text of the library is not passed on
+        foreach string bad in (("x", "<svg", "<a/>", svg("&secret;"), svg("<rect>"), "\n", "<?xml version=\"1.0\"?>")) {
+            assertEq("CAIRO-ERROR: failed to load SVG: the document cannot be read",
+                governed(sub () { new CairoSvgReader(binary(bad)); }), bad);
+        }
+        assertEq("CAIRO-ERROR: SVG data is empty", governed(sub () { new CairoSvgReader(binary()); }));
+        assertEq("ok", governed(sub () { new CairoSvgReader(doc); }));
+    }
+
+    #! an object can be made by code with a sandbox and used by code without one, and the other way round
+    private testLent() {
+        string doc = svg("<rect x=\"5\" y=\"5\" width=\"20\" height=\"10\"/>");
+        string path = dir + "/lent.svg";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(doc);
+        f.close();
+        binary expected = draw(doc);
+        code<binary(CairoSvgReader)> use = binary sub (CairoSvgReader r) {
+            CairoSurface s = image();
+            r.renderTo(new CairoContext(s));
+            r.getInkRect();
+            return s.writeToPngData();
+        };
+        CairoSvgReader lent(binary(doc));
+        binary got;
+        assertEq("ok", governed(sub () { got = use(lent); }));
+        assertEq(expected, got);
+        assertEq(expected, use(lent));
+
+        *CairoSvgReader made;
+        assertEq("ok", governed(sub () { made = new CairoSvgReader(binary(doc)); }));
+        assertEq(expected, use(made));
+
+        # its bytes are not known here
+        CairoSvgReader file(path);
+        assertEq(expected, use(file));
+        assertRegex("^" + Limit + ": .*read from a file", governed(sub () { use(file); }));
+        assertRegex("^" + Limit + ": .*read from a file", governed(sub () { file.getInkRect(); }));
+        assertEq("ok", governed(sub () { file.getWidth(); }));
+    }
+
+    private testFiles() {
+        string doc = svg("<rect x=\"5\" y=\"5\" width=\"20\" height=\"10\"/>");
+        string path = dir + "/a.svg";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(doc);
+        f.close();
+        string fifo = dir + "/pipe.svg";
+        assertEq(0, system("mkfifo '" + fifo + "'"));
+        string large = dir + "/large.svg";
+        assertEq(0, system("truncate -s 16777217 '" + large + "'"));
+
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(True);
+        sm.setMemoryLimit(400 * MiB);
+        CairoSurface s = image();
+        code c = sub (string name) { new CairoSvgReader(name).renderTo(new CairoContext(s)); };
+        assertEq("ok", governed(sub () { c(path); }, sm));
+        assertEq(draw(doc), s.writeToPngData());
+        assertRegex("^CAIRO-ERROR: .*not a regular file", governed(sub () { c(fifo); }, sm));
+        assertRegex("^CAIRO-ERROR: .*not a regular file", governed(sub () { c(dir); }, sm));
+        assertRegex("^CAIRO-ERROR: failed to load SVG from", governed(sub () { c(dir + "/none"); }, sm));
+        assertRegex("^" + Limit + ": .*up to 16777216 bytes, and '.*/large.svg' has 16777217",
+            governed(sub () { c(large); }, sm));
+
+        # its bytes count for the sandbox as long as the reader exists
+        File f1();
+        f1.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f1.write(svg("<!--" + strmul("x", 3 * MiB) + "-->"));
+        f1.close();
+        *CairoSvgReader r;
+        assertEq("ok", governed(sub () { r = new CairoSvgReader(path); }, sm));
+        assertGt(3 * MiB, sm.getMemoryUsage());
+        assertLt(4 * MiB, sm.getMemoryUsage());
+        delete r;
+        assertEq(0, sm.getMemoryUsage());
+        # there is no room for them
+        *string ballast;
+        assertEq("ok", governed(sub () { ballast = strmul("x", 148 * MiB); }, sm));
+        sm.setMemoryLimit(sm.getMemoryUsage() + 2 * MiB);
+        assertRegex("^SANDBOX-MEMORY-LIMIT", governed(sub () { r = new CairoSvgReader(path); }, sm));
+        delete ballast;
+
+        SandboxManager closed();
+        closed.setFilesystemDefaultPolicy(False);
+        foreach string name in ((path, fifo, dir + "/none")) {
+            assertRegex("^FILESYSTEM-ACCESS-DENIED", governed(sub () { c(name); }, closed), name);
+        }
+        # a document from the caller needs no file rights
+        assertEq("ok", governed(sub () { draw(doc); }, closed));
+    }
+
+    #! each public method, called by code without the rights for files and processes
+    private testRestricted() {
+        Program p(PO_NEW_STYLE | PO_NO_FILESYSTEM | PO_NO_EXTERNAL_PROCESS | PO_NO_NETWORK);
+        p.setSandboxManager(new SandboxManager());
+        p.parse("auto sub call(string method, binary doc) {
+            CairoSvgReader r(doc);
+            if (method == 'renderTo') {
+                r.renderTo(new CairoContext(CairoSurface::createImage(9, 9)));
+                return True;
+            }
+            return call_object_method(r, method);
+        }", "restricted");
+        binary doc = binary(svg("<rect width=\"9\" height=\"9\"/>"));
+        # they get the bytes of the caller, and touch no file that the caller can name
+        list<string> methods = ("getWidth", "getHeight", "getDimensions", "getInkRect", "getMetadata", "renderTo");
+        foreach string method in (methods) {
+            assertTrue(exists p.callFunction("call", method, doc), method);
+        }
+        # no other one but the static method isAvailable()
+        assertEq(sort(methods + "constructor"), sort(get_method_list(new CairoSvgReader(doc))));
+
+        # the one that opens a file
+        string err;
+        try {
+            p.parse("sub open(string path) { new CairoSvgReader(path); }", "file");
+            p.callFunction("open", dir + "/a.svg");
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex.err;
+        }
+        assertRegex("ILLEGAL|INVALID|DENIED|PARSE", err);
+    }
+
+    #! the size of a document in each unit, with 96 pixels in an inch
+    private testUnits() {
+        hash<string, list<float>> sizes = {
+            "width=\"40\" height=\"30\"": (40.0, 30.0),
+            "width=\"40px\" height=\"30px\"": (40.0, 30.0),
+            "width=\"1in\" height=\"2in\"": (96.0, 192.0),
+            "width=\"2.54cm\" height=\"5.08cm\"": (96.0, 192.0),
+            "width=\"25.4mm\" height=\"50.8mm\"": (96.0, 192.0),
+            "width=\"36pt\" height=\"72pt\"": (48.0, 96.0),
+            "width=\"3pc\" height=\"6pc\"": (48.0, 96.0),
+            "width=\"2em\" height=\"3em\" font-size=\"20\"": (40.0, 60.0),
+            "width=\"2ex\" height=\"3ex\" font-size=\"20\"": (20.0, 30.0),
+            # a percentage of the view box
+            "width=\"50%\" height=\"25%\" viewBox=\"0 0 200 100\"": (100.0, 25.0),
+            "width=\"50%\" height=\"50%\"": (150.0, 75.0),
+            "width=\"0\" height=\"50%\"": (0.0, 75.0),
+            "width=\"100%\" height=\"50%\" viewBox=\"0 0 200 100\"": (200.0, 50.0),
+            "width=\"50%\" height=\"100%\" viewBox=\"0 0 200 100\"": (100.0, 100.0),
+            "width=\"50%\" height=\"30\" viewBox=\"0 0 200 100\"": (100.0, 30.0),
+            "width=\"30\" height=\"50%\" viewBox=\"0 0 200 100\"": (30.0, 50.0),
+            # each other unit beside a percentage
+            "width=\"1in\" height=\"50%\"": (96.0, 75.0),
+            "width=\"2.54cm\" height=\"50%\"": (96.0, 75.0),
+            "width=\"25.4mm\" height=\"50%\"": (96.0, 75.0),
+            "width=\"36pt\" height=\"50%\"": (48.0, 75.0),
+            "width=\"3pc\" height=\"50%\"": (48.0, 75.0),
+            "width=\"40\" height=\"50%\"": (40.0, 75.0),
+            "width=\"2em\" height=\"50%\"": (24.0, 75.0),
+            "width=\"2ex\" height=\"50%\"": (12.0, 75.0),
+            # with the size of the font
+            "width=\"2em\" height=\"50%\" font-size=\"20\"": (40.0, 75.0),
+            "width=\"50%\" height=\"2ex\" font-size=\"20\"": (150.0, 20.0),
+            "width=\"2em\" height=\"50%\" style=\"font-size: 15pt\" viewBox=\"0 0 200 100\"": (40.0, 50.0),
+            "width=\"2em\" font-size=\"150%\" viewBox=\"0 0 200 100\"": (36.0, 18.0),
+            "height=\"2em\" font-size=\"2em\" viewBox=\"0 0 200 100\"": (96.0, 48.0),
+            "style=\"width: 2em; height: 50%; font-size: 20px\"": (40.0, 75.0),
+            # no size
+            "": (300.0, 150.0),
+            "viewBox=\"0 0 200 100\"": (200.0, 100.0),
+            "viewBox=\"0 0 0 100\"": (300.0, 150.0),
+            "width=\"40\" viewBox=\"0 0 200 100\"": (40.0, 20.0),
+            "height=\"30\" viewBox=\"0 0 200 100\"": (60.0, 30.0),
+            "height=\"30\"": (300.0, 30.0),
+            # a number beyond the range of a 32-bit float is ignored
+            "width=\"1e307in\" height=\"1in\"": (300.0, 96.0),
+            "width=\"1e307in\" height=\"1in\" viewBox=\"0 0 200 100\"": (192.0, 96.0),
+            "height=\"30\" viewBox=\"0 0 1e300 100\"": (300.0, 30.0),
+        };
+        foreach hash<auto> i in (sizes.pairIterator()) {
+            binary doc = binary("<svg xmlns=\"http://www.w3.org/2000/svg\" " + i.key + "/>");
+            list<auto> got;
+            code c = sub () {
+                CairoSvgReader r(doc);
+                got = (r.getWidth(), r.getHeight());
+            };
+            c();
+            check(i.value, got, i.key);
+            if (fences) {
+                remove got;
+                assertEq("ok", governed(c), i.key);
+                check(i.value, got, i.key);
+            }
+        }
+
+        # the document is not changed when its size is found
+        string content = "<rect width=\"50%\" height=\"50%\"/><rect x=\"1em\" y=\"1em\" width=\"1em\" height=\"1em\"/>"
+            "<svg x=\"50%\" width=\"50%\" height=\"1em\"><rect width=\"100%\" height=\"100%\" opacity=\"0.5\"/></svg>";
+        code<binary(string)> picture = binary sub (string size) {
+            return draw("<svg xmlns=\"http://www.w3.org/2000/svg\" font-size=\"10\" viewBox=\"0 0 40 30\" " + size + ">"
+                + content + "</svg>");
+        };
+        foreach hash<auto> i in ({
+            "width=\"4em\" height=\"50%\"": "width=\"40\" height=\"15\"",
+            "width=\"50%\" height=\"1.5em\"": "width=\"20\" height=\"15\"",
+        }.pairIterator()) {
+            string size = i.key;
+            binary same = picture(i.value);
+            assertEq(same, picture(size), size);
+            if (fences) {
+                binary got;
+                assertEq("ok", governed(sub () { got = picture(size); }), size);
+                assertEq(same, got, size);
+            }
+        }
+
+        # lengths in the document have the same resolution: this fills it
+        binary doc = binary("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0.5in\" height=\"0.25in\">"
+            "<rect width=\"0.5in\" height=\"0.25in\"/></svg>");
+        hash<CairoPathExtents> rect;
+        code c = sub () { rect = new CairoSvgReader(doc).getInkRect(); };
+        c();
+        check((48.0, 24.0), (rect.x2, rect.y2), "ink");
+        if (fences) {
+            rect = <CairoPathExtents>{};
+            assertEq("ok", governed(c));
+            check((48.0, 24.0), (rect.x2, rect.y2), "ink");
+        }
+    }
+
+    #! compares two sizes, which can differ by rounding
+    private check(list<auto> expected, list<auto> got, string label) {
+        assertEq(expected, (map round(1000.0 * $1) / 1000.0, got), label);
+    }
+
+    private testSizes() {
+        # the size of the document
+        binary large = binary("<svg" + strmul(" ", 16 * MiB));
+        assertRegex("^" + Limit + ": .*up to 16777216 bytes", governed(sub () { new CairoSvgReader(large); }));
+        assertEq("ok", governed(sub () { new CairoSvgReader(binary(svg(strmul("<!--" + strmul("x", MiB)
+            + "-->", 15)))); }));
+
+        # a document without a size
+        foreach string size in ("width=\"0\" height=\"0\"", "width=\"0\" height=\"30\"") {
+            binary none = binary("<svg xmlns=\"http://www.w3.org/2000/svg\" " + size + "><rect width=\"5\" "
+                "height=\"5\"/></svg>");
+            assertRegex("^CAIRO-ERROR: .*the document has no valid size", governed(sub () {
+                new CairoSvgReader(none).getInkRect();
+            }), size);
+            CairoSurface empty = image();
+            binary before = empty.writeToPngData();
+            assertEq("ok", governed(sub () { new CairoSvgReader(none).renderTo(new CairoContext(empty)); }), size);
+            assertEq(before, empty.writeToPngData(), size);
+        }
+
+        # the size of the image: nothing is allocated for it
+        SandboxManager sm();
+        sm.setMemoryLimit(330 * MiB);
+        CairoSurface s = image(7000, 7000);
+        assertRegex("^" + Limit + ": .*image of 7000 x 7000 pixels", governed(sub () {
+            new CairoSvgReader(binary(svg("", 7000, 7000))).renderTo(new CairoContext(s));
+        }, sm));
+        assertEq(0, sm.getMemoryUsage());
+        # it counts for the sandbox
+        sm.setMemoryLimit(320 * MiB);
+        *string ballast;
+        assertEq("ok", governed(sub () { ballast = strmul("x", 200 * MiB); }, sm));
+        assertRegex("^SANDBOX-MEMORY-LIMIT", governed(sub () {
+            new CairoSvgReader(binary(svg("", 6000, 6000))).renderTo(new CairoContext(s));
+        }, sm));
+        delete ballast;
+        assertEq(0, sm.getMemoryUsage());
+    }
+
+    private testMemory() {
+        binary doc = binary(svg(text));
+        SandboxManager sm();
+        sm.setMemoryLimit(128 * MiB - 1);
+        assertRegex("^" + Limit + ": .*at least 128 MB, and the sandbox allows 127",
+            governed(sub () { new CairoSvgReader(doc); }, sm));
+        # the smallest limit is enough for text
+        sm.setMemoryLimit(128 * MiB);
+        binary got;
+        assertEq("ok", governed(sub () { got = draw(svg(text)); }, sm));
+        assertEq(draw(svg(text)), got);
+
+        # each group needs a picture of its own
+        string groups = strmul("<g opacity=\"0.5\">", 30) + "<rect width=\"3000\" height=\"3000\"/>"
+            + strmul("</g>", 30);
+        checkLeft("groups", sub () {
+            CairoSurface s = image(3000, 3000);
+            binary before = s.writeToPngData();
+            assertRegex("^(CAIRO-LIMIT-ERROR: .*needs more than 512 MB|CAIRO-ERROR: failed to render)",
+                governed(sub () {
+                    new CairoSvgReader(binary(svg(groups, 3000, 3000))).renderTo(new CairoContext(s));
+                }));
+            assertEq(before, s.writeToPngData());
+        });
+    }
+
+    #! returns a document that needs much time
+    private static string getSlow() {
+        return svg("<filter id=\"f\" x=\"0\" y=\"0\" width=\"1\" height=\"1\">"
+            + strmul("<feTurbulence baseFrequency=\"0.01\" numOctaves=\"200\"/>", 100)
+            + "</filter><rect width=\"2000\" height=\"2000\" filter=\"url(#f)\"/>", 2000, 2000);
+    }
+
+    private testTime() {
+        binary doc = binary(getSlow());
+        CairoSurface s = image(2000, 2000);
+        code c = sub () { new CairoSvgReader(doc).renderTo(new CairoContext(s)); };
+        checkLeft("CPU time", sub () {
+            date start = now_us();
+            string result = governed(c);
+            # on a busy host, the program can reach the limit for the whole time before it gets 10 seconds of CPU time
+            assertRegex("^" + Limit + ": the SVG document (cannot be used: it needs more than 10|was not finished "
+                "within 30) seconds$", result);
+            assertGe(result =~ /within/ ? 30 : 5, (now_us() - start).durationSeconds());
+        });
+        # the limit of the sandbox ends it earlier
+        checkLeft("time of the sandbox", sub () {
+            SandboxManager sm();
+            sm.setWallTimeLimit(500);
+            date start = now_us();
+            assertRegex("^SANDBOX", governed(c, sm));
+            assertLt(8, (now_us() - start).durationSeconds());
+        });
+    }
+
+    #! returns false if the process has ended, also if no other one has collected it
+    private static bool isRunning(string pid) {
+        try {
+            string stat = ReadOnlyFile::readTextFile("/proc/" + pid + "/stat");
+            return !inlist((stat =~ x/\) (.)/)[0], ("Z", "X"));
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    #! returns true if the program has had CPU time for more than 100 ms
+    private static bool isBusy(string pid) {
+        try {
+            string stat = ReadOnlyFile::readTextFile("/proc/" + pid + "/stat");
+            # after the name, the user time is the 12th value, in units of 10 ms
+            return (stat =~ x/\) (.*)/)[0].split(" ")[11].toInt() > 10;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    private testCancel() {
+        binary doc = binary(getSlow());
+        code<string(code)> wait = string sub (code act) {
+            Queue started();
+            Queue result();
+            int tid = background sub () {
+                CairoSurface s = image(2000, 2000);
+                started.push(True);
+                result.push(governed(sub () { new CairoSvgReader(doc).renderTo(new CairoContext(s)); }));
+            }();
+            started.get();
+            # until the program that draws exists
+            date end = now_us() + 20s;
+            while (now_us() < end) {
+                list<string> children = getChildren();
+                # it has set its limits, and needs time: then it is not the one that only reads the size
+                if (children && isBusy(children[0])) {
+                    act(tid, children[0].toInt());
+                    break;
+                }
+                usleep(1ms);
+            }
+            return result.get(60s);
+        };
+        checkLeft("cancel", sub () {
+            assertRegex("^THREAD-CANCEL", wait(sub (int tid, int pid) { cancel_thread(tid); }));
+        });
+        checkLeft("killed", sub () {
+            hash<string, string> proc;
+            list<string> fds;
+            string cwd;
+            assertRegex("^CAIRO-LIMIT-ERROR", wait(sub (int tid, int pid) {
+                string path = "/proc/" + pid + "/";
+                cwd = readlink(path + "cwd");
+                Dir d();
+                d.chdir(path + "fd");
+                fds = d.list();
+                proc = map {$1: ReadOnlyFile::readTextFile(path + $1)}, ("environ", "status", "limits");
+                kill(pid, SIGKILL);
+            }));
+            # it has nothing of this process but its socket, and only variables for fonts and the locale
+            assertEq("/", cwd);
+            assertEq(("0", "1", "2"), sort(fds));
+            list<string> names = map $1.split("=")[0], (select proc.environ.split("\0"), $1.val());
+            assertEq((), select names, !inlist($1, ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                "FONTCONFIG_FILE", "FONTCONFIG_PATH", "FONTCONFIG_SYSROOT", "LANG", "LC_ALL", "LC_CTYPE")));
+            assertTrue(inlist("HOME", names));
+            assertRegex("SigBlk:\\s+0+\n", proc.status);
+            # it has only set the signal for the size of files itself
+            assertRegex("SigIgn:\\s+0*1000000\n", proc.status);
+            assertRegex("NoNewPrivs:\\s+1\n", proc.status);
+            assertRegex("Max cpu time\\s+10\\s+11 ", proc.limits);
+            assertRegex("Max file size\\s+0\\s+0 ", proc.limits);
+            assertRegex("Max address space\\s+536870912\\s+536870912 ", proc.limits);
+        });
+    }
+
+    #! runs a script with a copy of the module that has another program; returns its output
+    private string other(*string program, string script, *bool real) {
+        prepare(program, script);
+        if (real) {
+            assertEq(0, system(sprintf("cp '%s/qore-cairo-svg' '%s/copy'", modules, dir)));
+        }
+        string rv = backquote(sprintf("QORE_MODULE_DIR='%s/copy' LANG=C.UTF-8 %sqore "
+            "--enable-debug '%s/script.qr' 2>&1", dir, prefix, dir));
+        trim rv;
+        return rv;
+    }
+
+    #! writes a script and a copy of the module
+    private prepare(*string program, string script) {
+        string copy = dir + "/copy";
+        system("rm -r '" + copy + "' 2>/dev/null");
+        mkdir(copy);
+        assertEq(0, system(sprintf("cp '%s'/cairo-api-*.qmod '%s'", modules, copy)));
+        if (program) {
+            write(copy + "/qore-cairo-svg", "#!/bin/sh\n" + program);
+            chmod(copy + "/qore-cairo-svg", 0755);
+        }
+        write(dir + "/script.qr", "%requires cairo
+%requires Util
+string sub governed(code c, *SandboxManager sandbox) {
+    Program p(PO_NEW_STYLE);
+    p.setSandboxManager(sandbox ?? new SandboxManager());
+    string rv;
+    SandboxManager::callGoverned(auto sub () {
+        try {
+            c();
+            rv = 'ok';
+        } catch (hash<ExceptionInfo> ex) {
+            rv = ex.err + ': ' + ex.desc;
+        }
+    }, p);
+    return rv;
+}
+const doc = binary('" + svg("") + "');
+sub main() {
+    code reader = sub () { new CairoSvgReader(doc); };
+" + script + "}
+main();
+");
+    }
+
+    private static write(string path, string text) {
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(text);
+    }
+
+    #! a call ends after 30 seconds, also one that only waits for others
+    private testDeadline() {
+        string script = "SandboxManager sm();
+Queue q();
+date start = now_us();
+for (int i = 0; i < 3; ++i) {
+    background sub () { q.push(governed(reader, sm)); }();
+}
+for (int i = 0; i < 3; ++i) {
+    printf('%s %y\n', q.get(), (now_us() - start).durationSeconds() >= 29);
+}
+";
+        string expected = Limit + ": the SVG document was not finished within 30 seconds True";
+        assertEq(expected + "\n" + expected + "\n" + expected, other("exec /bin/sleep 60\n", script));
+    }
+
+    #! the program ends with the process that has started it
+    private testCallerEnd() {
+        write(dir + "/slow.svg", getSlow());
+        string script = "binary doc = ReadOnlyFile::readBinaryFile('" + dir + "/slow.svg');
+governed(sub () { new CairoSvgReader(doc).renderTo(new CairoContext(CairoSurface::createImage(2000, 2000))); });
+";
+        # only prepares the script
+        prepare(NOTHING, script);
+        assertEq(0, system(sprintf("cp '%s/qore-cairo-svg' '%s/copy'", modules, dir)));
+        string pid = backquote(sprintf("QORE_MODULE_DIR='%s/copy' qore --enable-debug '%s/script.qr' "
+            "9< /dev/zero > /dev/null 2>&1 & echo $!", dir, dir));
+        trim pid;
+        *string child;
+        date end = now_us() + 20s;
+        while (!child && now_us() < end) {
+            foreach string i in (backquote("cat /proc/" + pid + "/task/*/children 2>/dev/null").split(" ")) {
+                if (i.val() && isBusy(i)) {
+                    child = i;
+                }
+            }
+            usleep(1ms);
+        }
+        assertTrue(exists child);
+        # it has no descriptor of the caller
+        assertTrue(is_link("/proc/" + pid + "/fd/9"));
+        Dir d();
+        d.chdir("/proc/" + child + "/fd");
+        assertEq(("0", "1", "2"), sort(d.list()));
+        kill(pid.toInt(), SIGKILL);
+        # it would need 10 seconds of CPU time
+        end = now_us() + 3s;
+        while (isRunning(child) && now_us() < end) {
+            usleep(1ms);
+        }
+        assertFalse(isRunning(child));
+    }
+
+    #! a text is not left out without an error if there is not enough memory for its font
+    private testFonts() {
+        if (!text) {
+            testSkip("the system has no font");
+        }
+        string layers = "<g opacity=\"0.99\">";
+        string end = "</g>";
+        map (layers += "<text x=\"2\" y=\"25\" font-size=\"10\" font-family=\"" + $1 + "\">Ab</text>"),
+            ("sans", "serif", "monospace");
+        # the program with less memory than it asks for: the libraries go on without a font if they get none for it
+        string form = "ulimit -v $(cat '" + dir + "/size'); exec '" + modules + "/qore-cairo-svg'\n";
+        foreach string content in (text, strmul("<g opacity=\"0.99\">", 40) + layers + strmul(end, 41)) {
+            string rv = other(form, "binary doc1 = binary('" + svg(content) + "');
+code<binary()> draw = binary sub () {
+    CairoSurface s = CairoSurface::createImage(40, 30);
+    new CairoSvgReader(doc1).renderTo(new CairoContext(s));
+    return s.writeToPngData();
+};
+binary good = draw();
+code<string(int)> at = string sub (int size) {
+    File f();
+    f.open2('" + dir + "/size', O_CREAT | O_WRONLY | O_TRUNC);
+    f.write(size.toString());
+    f.close();
+    binary got;
+    string rc = governed(sub () { got = draw(); });
+    if (rc =~ /^CAIRO-LIMIT-ERROR: .*more than 512 MB of memory/) {
+        return 'refused';
+    }
+    return rc != 'ok' ? rc : got == good ? 'complete' : 'another picture';
+};
+# the least memory that is enough, in kB
+int low = 8192;
+int high = 262144;
+while (high - low > 16) {
+    int size = (low + high) / 2;
+    if (at(size) == 'complete') {
+        high = size;
+    } else {
+        low = size;
+    }
+}
+# near it, a part of the calls can get less than they need
+hash<string, bool> all;
+for (int size = high - 1024; size <= high + 128; size += 32) {
+    for (int i = 0; i < 4; ++i) {
+        all{at(size)} = True;
+    }
+}
+printf('%s\n', foldl $1 + ', ' + $2, sort(keys all));
+");
+            assertEq("complete, refused", rv);
+        }
+    }
+
+    #! builds the library that changes what the C library does for the program; returns its path
+    private string buildFixture() {
+        string rv = dir + "/no-memory.so";
+        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -fno-builtin -shared -fPIC "
+            "'%s/no-memory-fixture.c' -o '%s' -ldl", get_script_dir(), rv)));
+        return rv;
+    }
+
+    #! returns the number of CPUs that this process can use, as the module counts them
+    /** The program "nproc" can also count the CPU time that a container has.
+    */
+    private static int getCpus() {
+        *list<*string> cpus = (ReadOnlyFile::readTextFile("/proc/self/status") =~ x/Cpus_allowed_list:\s*(\S+)/);
+        int rv = 0;
+        foreach string range in (cpus[0].split(",")) {
+            list<string> ends = range.split("-");
+            rv += ends.last().toInt() - ends[0].toInt() + 1;
+        }
+        return rv;
+    }
+
+    private testNoMemory() {
+        if (!text || system("cc --version > /dev/null 2>&1")) {
+            testSkip("the system has no font, or no C compiler");
+        }
+        string library = buildFixture();
+        # the program ends if one of them fails once, no matter what the libraries would do without that memory
+        string form = "export LD_PRELOAD='" + library + "' $(cat '" + dir + "/call'); exec '" + modules
+            + "/qore-cairo-svg'\n";
+        string rv = other(form, "binary doc1 = binary('" + svg(text) + "');
+code<string(string, int)> at = string sub (string function, int call) {
+    File f();
+    f.open2('" + dir + "/call', O_CREAT | O_WRONLY | O_TRUNC);
+    f.write('NO_MEMORY_FUNCTION=' + function + ' NO_MEMORY_CALL=' + call);
+    f.close();
+    return governed(sub () {
+        new CairoSvgReader(doc1).renderTo(new CairoContext(CairoSurface::createImage(40, 30)));
+    });
+};
+foreach string function in ('malloc', 'calloc', 'realloc', 'mmap') {
+    int refused = 0;
+    # the first call that did not fail anything, as there are not so many
+    *int end;
+    # many of the first calls, and then ever fewer; all of them up to the last one must be refused
+    for (int call = 1; call < 200000; call += 1 + call / 5) {
+        string rc = at(function, call);
+        if (rc == 'ok') {
+            end = end ?? call;
+        } else if (rc !~ /^CAIRO-LIMIT-ERROR: .*more than 512 MB of memory/) {
+            printf('%s %d: %s\n', function, call, rc);
+        } else {
+            ++refused;
+            if (end) {
+                printf('%s: call %d can fail\n', function, end);
+                break;
+            }
+        }
+    }
+    # a system can need mmap() for very few files
+    int needed = function == 'mmap' ? 1 : 4;
+    printf('%s %s\n', function, refused >= needed ? 'refused'
+        : sprintf('%d refused, call %y is the first that did not fail anything', refused, end));
+}
+printf('%s\n', at('none', 1));
+");
+        assertEq("malloc refused\ncalloc refused\nrealloc refused\nmmap refused\nok", rv);
+    }
+
+    private testNoFontFile() {
+        *string font = trim(backquote("fc-match -f '%{file}' sans 2>/dev/null"));
+        if (!text || !font.val() || !is_readable(font)) {
+            testSkip("the system has no font, or no fc-match");
+        }
+        # fontconfig finds the font below this directory, and Cairo looks for the file without it
+        string root = dir + "/root";
+        assertEq(0, system(sprintf("mkdir -p '%s/etc/fonts' '%s/own-fonts' && cp '%s' '%s/own-fonts'", root, root,
+            font, root)));
+        write(root + "/etc/fonts/fonts.conf", "<?xml version=\"1.0\"?><fontconfig><dir>/own-fonts</dir></fontconfig>");
+        on_exit {
+            prefix = "";
+        }
+        prefix = "FONTCONFIG_SYSROOT='" + root + "' FONTCONFIG_FILE=/etc/fonts/fonts.conf ";
+        string script = "printf('%s\n', governed(sub () {
+    new CairoSvgReader(binary('" + svg("@") + "')).renderTo(new CairoContext(CairoSurface::createImage(40, 30)));
+}));
+";
+        assertRegex("^CAIRO-LIMIT-ERROR: .*cannot be drawn completely", other(NOTHING, replace(script, "@", text),
+            True));
+        # a document without a text can be drawn
+        assertEq("ok", other(NOTHING, replace(script, "@", ""), True));
+    }
+
+    #! two programs for a sandbox at the same time, and as many as there are CPUs for all of them
+    private testPlaces() {
+        string log = dir + "/log";
+        # each program writes a line when it starts and when it ends
+        string program = sprintf("echo + >> '%s'; /bin/sleep 0.3; echo - >> '%s'\n", log, log);
+        string form = "Counter c(8);
+list<SandboxManager> managers = map new SandboxManager(), xrange(%d);
+for (int i = 0; i < 8; ++i) {
+    background sub (SandboxManager sm) {
+        on_exit c.dec();
+        governed(reader, sm);
+    }(managers[i %% managers.size()]);
+}
+c.waitForZero();
+printf('done\n');
+";
+        code<int(int)> most = int sub (int managers) {
+            unlink(log);
+            assertEq("done", other(program, sprintf(form, managers)));
+            int now = 0;
+            int highest = 0;
+            string text = ReadOnlyFile::readTextFile(log);
+            trim text;
+            list<string> lines = text.split("\n");
+            assertEq(16, lines.size());
+            foreach string line in (lines) {
+                now += line == "+" ? 1 : -1;
+                highest = max(highest, now);
+            }
+            return highest;
+        };
+        # there can be fewer CPUs
+        int cpus = getCpus();
+        assertEq(min(cpus, 2), most(1));
+        int four = most(4);
+        assertGe(min(cpus, 3), four);
+        assertLe(min(cpus, 8), four);
+        # with one CPU
+        if (!system("taskset -c 0 true 2> /dev/null")) {
+            prefix = "taskset -c 0 ";
+            on_exit prefix = "";
+            assertEq(1, most(4));
+        }
+
+        # a call that waits for its place can be cancelled, and ends with the limit of its sandbox
+        string script = "SandboxManager sm();
+Queue q();
+for (int i = 0; i < 2; ++i) {
+    background sub () { q.push(governed(reader, sm)); }();
+}
+while (True) {
+    *string log = is_file('" + log + "') ? ReadOnlyFile::readTextFile('" + log + "') : NOTHING;
+    if (log && log.size() >= 4) {
+        break;
+    }
+    usleep(1ms);
+}
+Queue w();
+int tid = background sub () { w.push(governed(reader, sm)); }();
+usleep(100ms);
+cancel_thread(tid);
+printf('%s\n', w.get(2s));
+";
+        unlink(log);
+        assertRegex("^THREAD-CANCEL", other(sprintf("echo + >> '%s'; exec /bin/sleep 4\n", log), script));
+    }
+
+    #! an answer of another form is refused, and nothing of it is passed on
+    private testAnswers() {
+        string script = "printf('%s\n', governed(reader));
+code<int()> count = int sub () {
+    Dir d();
+    d.chdir('/proc/self/fd');
+    # Qore keeps one for a thread that can be cancelled
+    return (select d.list(), is_link('/proc/self/fd/' + $1)
+        && readlink('/proc/self/fd/' + $1) != 'anon_inode:[eventfd]').size();
+};
+int fds = count();
+governed(reader);
+printf('%d\n', count() - fds);
+";
+        # the bytes of the size, the image and the version for an answer that would be right
+        string version = get_module_hash().cairo.version;
+        binary program = ReadOnlyFile::readBinaryFile(modules + "/qore-cairo-svg");
+        # the sixth byte of an ELF file is 1 for little-endian
+        bool little = program.toHex().substr(10, 2) == "01";
+        # a number in the byte order of the host, as the program "printf" reads it
+        code<string(int, int)> num = string sub (int value, int size) {
+            list<string> bytes = map sprintf("\\%03o", (value >> (8 * $1)) & 0xff), xrange(size);
+            return (little ? bytes : reverse(bytes)).join("");
+        };
+        code<string(int, string, int, string)> answer = string sub (int magic, string number, int status,
+                string rest) {
+            return sprintf("printf '%s%s%s%s'; %s\n", num(magic, 4), num(status, 4), number,
+                strmul("\\000", 24 - number.size()), rest);
+        };
+        int magic_ok = 0x43535631;
+        string zero32 = "printf '" + strmul("\\000", 32) + "'; ";
+        # the size of the image, and the fences: the first bit is the one for files
+        code<string(int, int)> end = string sub (int image, int fences) {
+            return sprintf("printf '%s%s%s'", num(image, 8), num(fences, 4), num(0, 4));
+        };
+        string none = end(0, 1);
+        hash<string, list<string>> rows = {
+            "right": (answer(magic_ok, version, 0, zero32 + none), "^ok\\n0$"),
+            "nothing": ("exit 0\n", "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "CPU time": ("kill -s XCPU $$\n", "^CAIRO-LIMIT-ERROR: .*it needs more than 10 seconds\\n0$"),
+            "another signal": ("kill -s KILL $$\n", "^CAIRO-LIMIT-ERROR: .*more than 512 MB.*\\n0$"),
+            "short": ("printf '" + num(magic_ok, 4) + "'\n", "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "other start": (answer(magic_ok + 1, version, 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "other version": (answer(magic_ok, "0.9.0", 0, zero32 + none), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "more": (answer(magic_ok, version, 0, zero32 + none + "; printf x"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "an image": (answer(magic_ok, version, 0, zero32 + end(1, 1) + "; printf x"),
+                "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "not a number": (answer(magic_ok, version, 0, "printf '" + strmul("\\377", 32) + "'; " + none),
+                "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "error code": (answer(magic_ok, version, 0, zero32 + none + "; exit 3"), "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "unknown status": (answer(magic_ok, version, 99, zero32 + none), "^CAIRO-LIMIT-ERROR.*\\n0$"),
+            "no fence": (answer(magic_ok, version, 0, zero32 + end(0, 0)),
+                "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "other fences": (answer(magic_ok, version, 0, zero32 + end(0, 6)), "^CAIRO-ERROR: .*does not fit.*\\n0$"),
+            "no Landlock": (answer(magic_ok, version, 7, zero32 + end(0, 0)),
+                "^CAIRO-LIMIT-ERROR: .*does not offer Landlock.*\\n0$"),
+            "document": (answer(magic_ok, version, 3, zero32 + none), "^CAIRO-ERROR: .*cannot be read\\n0$"),
+        };
+        foreach hash<auto> i in (rows.pairIterator()) {
+            assertRegex(i.value[1], other(i.value[0], script), i.key);
+        }
+        # the real program of another version refuses the request, and so does the module its answer
+        prepare(NOTHING, script);
+        string other_version = program.toHex();
+        string mark = binary(version).toHex() + "00";
+        assertGe(0, other_version.find(mark));
+        other_version = replace(other_version, mark, binary(version.substr(0, -1) + "x").toHex() + "00");
+        File f();
+        f.open2(dir + "/copy/qore-cairo-svg", O_CREAT | O_WRONLY | O_TRUNC, 0755);
+        f.write(parse_hex_string(other_version));
+        f.close();
+        assertRegex("^CAIRO-ERROR: .*does not fit.*\\n0", backquote(sprintf("QORE_MODULE_DIR='%s/copy' qore "
+            "--enable-debug '%s/script.qr' 2>&1", dir, dir)));
+    }
+
+    private testNoProgram() {
+        string script = "printf('%s\n', governed(reader)); printf('%y\n', new CairoSvgReader(doc).getWidth());";
+        # without a sandbox, documents are used as before
+        assertRegex("^CAIRO-ERROR: .*qore-cairo-svg.*cannot be started.*\\n40.0$", other(NOTHING, script));
+        # one that cannot be run
+        assertRegex("^CAIRO-ERROR: .*cannot be started", other("exit 0", "chmod('" + dir
+            + "/copy/qore-cairo-svg', 0644); printf('%s\n', governed(reader));"));
+    }
+
+    #! beside threads that start other processes
+    private testProcesses() {
+        # another process does not get the socket
+        string log = dir + "/started";
+        # the "ls" of BusyBox has an error for its own handle of the directory
+        string script = "string list = 'ls -l /proc/self/fd 2>/dev/null | grep -c socket:';
+string before = backquote(list);
+Queue q();
+background sub () { q.push(governed(reader)); }();
+while (!is_file('" + log + "')) {
+    usleep(1ms);
+}
+string during = backquote(list);
+q.get();
+printf('%y\n', before == during);
+";
+        assertEq("True", other("> '" + log + "'; exec /bin/sleep 1\n", script));
+
+        string doc = svg("<rect x=\"5\" y=\"5\" width=\"20\" height=\"10\"/>" + text);
+        binary expected = draw(doc);
+        checkLeft("processes", sub () {
+            Queue q();
+            Counter c();
+            for (int i = 0; i < 4; ++i) {
+                c.inc();
+                background sub () {
+                    on_exit c.dec();
+                    for (int j = 0; j < 15; ++j) {
+                        q.push(backquote("echo x") == "x\n" && !system("true"));
+                    }
+                }();
+                c.inc();
+                background sub () {
+                    on_exit c.dec();
+                    for (int j = 0; j < 8; ++j) {
+                        binary got;
+                        string rc = governed(sub () { got = draw(doc); });
+                        q.push(rc == "ok" && got == expected);
+                    }
+                }();
+            }
+            c.waitForZero();
+            assertEq(4 * 15 + 4 * 8, q.size());
+            while (!q.empty()) {
+                assertTrue(q.get());
+            }
+        });
+    }
+
+    #! the program reads no document if another process has started it than the one that sends the request
+    private testParent() {
+        string script = "printf('%s\n', governed(reader));";
+        string program = modules + "/qore-cairo-svg";
+        assertEq("ok", other("exec '" + program + "'\n", script));
+        assertRegex("^CAIRO-ERROR: .*does not fit", other("'" + program + "'\nexit $?\n", script));
+    }
+
+    #! the program has no descriptor of the caller, also if the kernel has no close_range()
+    private testDescriptors() {
+        if (system("cc --version > /dev/null 2>&1")) {
+            testSkip("the system has no C compiler");
+        }
+        string file = dir + "/descriptors";
+        assertEq("ok", other("export LD_PRELOAD='" + buildFixture() + "' OPEN_DESCRIPTORS='" + file + "'; exec '"
+            + modules + "/qore-cairo-svg'\n", "printf('%s\n', governed(reader));"));
+        assertEq("0", ReadOnlyFile::readTextFile(file));
+    }
+
+    #! the program has tried that it cannot open other files, use the network or reach another process
+    private testFences() {
+        assertTrue(inlist("files", fences));
+        # the same for each caller
+        list<string> got;
+        assertEq("ok", governed(sub () { got = CairoSvgReader::getSandboxFences(); }));
+        assertEq(fences, got);
+        if (Qore::PlatformCPU =~ /^(x86_64|aarch64)$/) {
+            assertTrue(inlist("calls", fences));
+        }
+    }
+
+    #! code that more than one sandbox governs has the places of each of them
+    private testNested() {
+        string log = dir + "/log";
+        string program = sprintf("echo + >> '%s'; /bin/sleep 0.3; echo - >> '%s'\n", log, log);
+        # a call that sandbox b governs, made by code that sandbox a governs
+        string form = "Queue q();
+code nested = sub (SandboxManager a, SandboxManager b) {
+    Program outer(PO_NEW_STYLE);
+    outer.setSandboxManager(a);
+    Program inner(PO_NEW_STYLE);
+    inner.setSandboxManager(b);
+    SandboxManager::callGoverned(auto sub () {
+        try {
+            SandboxManager::callGovernedComposed(reader, inner);
+            q.push('ok');
+        } catch (hash<ExceptionInfo> ex) {
+            # the program gives no answer
+            q.push(ex.err);
+        }
+    }, outer);
+};
+SandboxManager one();
+list<SandboxManager> others = map new SandboxManager(), xrange(6);
+SandboxManager last();
+for (int i = 0; i < 6; ++i) {
+    background nested(%s);
+}
+map printf('%%s ', q.get()), xrange(6);
+printf('\n');
+";
+        code<int(string)> run_all = int sub (string script) {
+            unlink(log);
+            assertEq(trim(strmul("CAIRO-LIMIT-ERROR ", 6)), trim(other(program, script)));
+            int now = 0;
+            int highest = 0;
+            foreach string line in (ReadOnlyFile::readTextFile(log).split("\n")) {
+                now += line == "+" ? 1 : (line == "-" ? -1 : 0);
+                highest = max(highest, now);
+            }
+            return highest;
+        };
+        code<int(string)> most = int sub (string managers) {
+            return run_all(sprintf(form, managers));
+        };
+        int cpus = getCpus();
+        int two = min(cpus, 2);
+        # one sandbox, whether it is the outer or the inner one, or the same twice
+        assertEq(two, most("one, others[i]"));
+        assertEq(two, most("others[i], one"));
+        assertEq(two, most("one, one"));
+        # also if it was made after the others
+        assertEq(two, most("others[i], last"));
+        # none that is the same
+        assertGe(min(cpus, 3), most("others[i], others[5 - i]"));
+        # a Program that sandboxed code has created keeps its sandbox, also without the Program of that code
+        assertEq(two, run_all("Program outer(PO_NEW_STYLE);
+outer.setSandboxManager(new SandboxManager());
+outer.parse(\"Program sub get() {
+    Program p(PO_NEW_STYLE);
+    p.parse('%requires cairo
+sub read(binary doc) { new CairoSvgReader(doc); }', 'made');
+    return p;
+}\", 'outer');
+Program made = outer.callFunction('get');
+delete outer;
+Queue q();
+for (int i = 0; i < 6; ++i) {
+    background sub () {
+        try {
+            made.callFunction('read', doc);
+            q.push('ok');
+        } catch (hash<ExceptionInfo> ex) {
+            q.push(ex.err);
+        }
+    }();
+}
+map printf('%s ', q.get()), xrange(6);
+printf('\n');
+"));
+    }
+
+    #! a child process made with fork() while other threads have all places, or start programs
+    private testFork() {
+        # the places of the parent are not taken in the child
+        string log = dir + "/log";
+        unlink(log);
+        string script = "Queue q();
+SandboxManager sm();
+for (int i = 0; i < 2; ++i) {
+    background sub () { q.push(governed(reader, sm)); }();
+}
+while (True) {
+    *string log = is_file('" + log + "') ? ReadOnlyFile::readTextFile('" + log + "') : NOTHING;
+    if (log && log.size() >= 4) {
+        break;
+    }
+    usleep(1ms);
+}
+int pid = fork();
+if (!pid) {
+    date start = now_us();
+    string rc = governed(reader, sm);
+    printf('%s %y\n', rc, now_us() - start < 8s);
+    exit(0);
+}
+printf('%s %s\n', q.get(), q.get());
+";
+        # the third program is that of the child; the others keep their places until it is there, for up to 15 seconds;
+        # the output ends with both processes
+        string program = sprintf("echo + >> '%s'; i=0
+while [ $(/usr/bin/wc -l < '%s') -lt 3 ] && [ $i -lt 150 ]; do /bin/sleep 0.1; i=$((i + 1)); done; exit 1\n", log, log);
+        list<string> lines = other(program, script).split("\n");
+        assertEq(2, lines.size(), lines.join("\n"));
+        map assertRegex("^CAIRO-LIMIT-ERROR", $1), lines;
+        # the line of the child says if it did not have to wait
+        assertEq(("True",), (map (split(" ", $1)).last(), lines, $1 =~ / (True|False)$/), lines.join("\n"));
+
+        # processes that are made meanwhile do not keep an answer from its end
+        script = "Counter c(4);
+Queue q();
+for (int i = 0; i < 4; ++i) {
+    background sub () {
+        on_exit c.dec();
+        for (int j = 0; j < 10; ++j) {
+            q.push(governed(reader));
+        }
+    }();
+}
+list<int> pids = ();
+date start = now_us();
+while (c.getCount()) {
+    int pid = fork();
+    if (!pid) {
+        sleep(20s);
+        exit(0);
+    }
+    push pids, pid;
+    usleep(5ms);
+}
+bool fast = now_us() - start < 15s;
+map kill($1, SIGKILL), pids;
+hash<string, bool> seen = map {q.get(): True}, xrange(q.size());
+printf('%y %y\n', keys seen, fast);
+";
+        assertEq("[\"ok\"] True", other(NOTHING, script, True));
+    }
+}

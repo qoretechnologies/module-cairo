@@ -13,7 +13,7 @@ Prepare a pinned source bundle with qore-packaging, then build it in the target
 distribution with networking disabled::
 
     python3 tools/packaging.py prepare --repo ../module-cairo --ref COMMIT \
-      --name qore-cairo-module --version 1.0.0 \
+      --name qore-cairo-module --version 1.1.0 \
       --spec qore-cairo-module.spec --output work/cairo-source
     python3 tools/build-local.py --source work/cairo-source \
       --image TARGET_SDK_IMAGE --output results/cairo-build --jobs 2

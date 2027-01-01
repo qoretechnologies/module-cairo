@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-cairo-module
-Version: 1.0.1
+Version: 1.1.0
 Release: 1%{?dist}
 Summary: Vector graphics and rendering providers for Qore
 License: MIT
@@ -23,6 +23,7 @@ BuildRequires: make
 BuildRequires: gcc-c++
 BuildRequires: pkgconfig(cairo)
 BuildRequires: pkgconfig(librsvg-2.0)
+BuildRequires: pkgconfig(fontconfig)
 %if 0%{?suse_version}
 BuildRequires: dejavu-fonts
 Requires: dejavu-fonts
@@ -34,6 +35,8 @@ Requires: dejavu-sans-fonts
 BuildRequires: qore-misc-tools >= 3.0.0~
 %endif
 BuildRequires: qore-devel >= 3.0.0~
+BuildRequires: qore-msgpack-module
+BuildRequires: qore-xml-module
 BuildRequires: qore-rpm-macros >= 3.0.0~
 %if %{with docs}
 BuildRequires: doxygen
@@ -109,6 +112,7 @@ qore-data-provider-i18n --no-color --check-source-tree --require-standard-locale
 %{_bindir}/qsvg
 %{_mandir}/man1/qsvg.1*
 %{_libdir}/qore-modules/cairo-api-*.qmod
+%{_libdir}/qore-modules/qore-cairo-svg
 %{_libdir}/qore-modules/CairoDataProvider/
 %{_datadir}/qore-modules/CairoDataProvider/
 %dir %{_datadir}/qore/metadata/cairo
@@ -120,5 +124,9 @@ qore-data-provider-i18n --no-color --check-source-tree --require-standard-locale
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Tue Dec 29 2026 David Nichols <david@qore.org> - 1.1.0-1
+- Build with qore-msgpack-module and qore-xml-module for DataProvider.
+- New version: SVG documents under a sandbox, with the program qore-cairo-svg.
+
 * Thu Oct 01 2026 David Nichols <david@qore.org> - 1.0.0-1
 - Package native and AOT modules, resources, documentation and offline tests.

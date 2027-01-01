@@ -31,6 +31,7 @@ PNG, PostScript, or EPS.
 - C++17 compiler
 - Cairo (required)
 - librsvg (optional; enables SVG input and conversion)
+- fontconfig (optional, on Linux: with librsvg, also for code that a sandbox governs)
 
 ## OS Packages
 
@@ -40,7 +41,7 @@ Ubuntu:
 sudo apt-get update
 sudo apt-get install -y cmake pkg-config libcairo2-dev
 # Optional: SVG input support
-sudo apt-get install -y librsvg2-dev
+sudo apt-get install -y librsvg2-dev libfontconfig-dev
 ```
 
 Alpine:
@@ -48,7 +49,7 @@ Alpine:
 ```bash
 sudo apk add --no-cache cmake pkgconfig cairo-dev
 # Optional: SVG input support
-sudo apk add --no-cache librsvg-dev
+sudo apk add --no-cache librsvg-dev fontconfig-dev
 ```
 
 Fedora:
@@ -56,7 +57,7 @@ Fedora:
 ```bash
 sudo dnf install -y cmake pkgconf-pkg-config cairo-devel
 # Optional: SVG input support
-sudo dnf install -y librsvg2-devel
+sudo dnf install -y librsvg2-devel fontconfig-devel
 ```
 
 MacPorts:

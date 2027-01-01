@@ -29,6 +29,7 @@
 #include "QC_CairoContext.h"
 #include "QC_CairoPattern.h"
 #include "QC_CairoSvgReader.h"
+#include "CairoSvgChild.h"
 
 #include <cairo.h>
 
@@ -73,6 +74,10 @@ static void cairo_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     hashdeclCairoPoint = init_hashdecl_CairoPoint(CairoNs);
     hashdeclCairoPathExtents = init_hashdecl_CairoPathExtents(CairoNs);
 
+#ifdef QORE_CAIRO_SVG_CHILD
+    CairoSvgChild::init();
+#endif
+
     CairoNs.addSystemClass(initCairoSurfaceClass(CairoNs));
     CairoNs.addSystemClass(initCairoPatternClass(CairoNs));
     CairoNs.addSystemClass(initCairoContextClass(CairoNs));
@@ -87,4 +92,7 @@ static void cairo_module_delete() {
     // NOTE: do NOT call cairo_debug_reset_static_data() here; Qore's GC may
     // not have collected all Cairo objects yet, and the function asserts that
     // all internal hash tables are empty (font cache, etc.)
+#ifdef QORE_CAIRO_SVG_CHILD
+    CairoSvgChild::del();
+#endif
 }

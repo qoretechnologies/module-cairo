@@ -76,7 +76,50 @@
 
     @section cairolimitssvg SVG Documents
 
-    The memory that librsvg needs for a document depends on what is in it, and is not limited.  SVG documents can
-    therefore not be read, drawn or measured with @ref Qore::Cairo::CairoSvgReader "CairoSvgReader" if a sandbox governs
-    the calling code; this is refused with \c CAIRO-LIMIT-ERROR.
+    The memory and the time that librsvg needs for a document depend on what is in it.  If a sandbox governs the calling
+    code, @ref Qore::Cairo::CairoSvgReader "CairoSvgReader" therefore reads, measures and draws a document in a process
+    of its own, which ends after each call.  This needs Linux with Landlock (see below); on other systems, these calls
+    are refused with \c CAIRO-LIMIT-ERROR if a sandbox governs the calling code.  Without a sandbox, documents are used
+    in the process of %Qore, without these limits.
+
+    |!Limit for a document under a sandbox|!Value
+    |Size of the document|16,777,216 bytes
+    |CPU time for each call|10 seconds
+    |Time for each call, with the wait for other documents|30 seconds
+    |Memory of the process|512 MB, or the memory limit of the sandbox if it is lower
+    |The lowest memory limit of a sandbox that can use documents|128 MB
+    |The image of the document|40,000,000 pixels
+    |Documents at the same time|2 for each sandbox, and for the whole process the number of CPUs that it can use
+
+    If more than one sandbox governs the calling code, the document counts for each of them.
+
+    A document that needs more is refused with \c CAIRO-LIMIT-ERROR.  A call also ends with the time limits of the
+    sandbox, and when its thread is cancelled.
+
+    - The memory of the process does not count for the sandbox.  The image does, and the bytes of a document that is
+      read from a file count as long as the reader exists.
+    - The document becomes an image, also on a page of a PDF, PostScript or SVG surface and on a recording surface: with
+      300 pixels per inch, and up to 18 million pixels.  Only the part inside of the size of the document is drawn.
+    - The document can contain images as \c data: addresses.  Files and other addresses that it names are not opened.
+    - A document that was read from a file by code without a sandbox cannot be used by code with one; give it to the
+      reader as binary data.
+    - If the process gets no memory at any time, for a font for example, it ends and the call is refused; the picture is
+      not drawn without a part of the document.
+    - Fonts are not found below the directory in \c FONTCONFIG_SYSROOT, with or without a sandbox: Cairo does not use it.
+
+    Before the process reads the document, it gives up rights that no document needs:
+    - It can open files only for reading, and only the directories with the fonts, the libraries and \c /usr/share.  It
+      cannot look into the process of %Qore.  This is Landlock, which has been part of the Linux kernel since version
+      5.13 and can be switched off there; without it, no document is used under a sandbox.
+    - It cannot use TCP ports, where the system offers this (Linux 6.7 or later).
+    - System calls for sockets, for other programs and for other processes, new ones too, and for signals to them, fail,
+      as do those that change the rights, the times or the attributes of files, where the system offers this (x86_64
+      and aarch64).
+
+    @ref Qore::Cairo::CairoSvgReader::getSandboxFences() "CairoSvgReader::getSandboxFences()" returns which of them
+    stand on a system.  They are additional protection, not a guarantee: keep librsvg and the libraries that it uses up
+    to date.
+
+    The program for this process is \c qore-cairo-svg, which is installed beside the module.  If it is missing or
+    belongs to another version, documents are refused with \c CAIRO-ERROR under a sandbox.
 */

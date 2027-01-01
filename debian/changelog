@@ -1,5 +1,6 @@
 qore-cairo-module (1.0.0~git20260930.1-0qore2~ubuntu26.04) UNRELEASED; urgency=medium
 
+  * Build with qore-msgpack-module and qore-xml-module for DataProvider.
   * Allow valid Qore source-fallback diagnostics in compiler autopkgtests
     when additional optional modules are installed.
 

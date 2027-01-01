@@ -27,7 +27,7 @@ export MAKE_JOBS=4
 
 # install dependencies
 apt-get update
-apt-get install -y libcairo2-dev librsvg2-dev
+apt-get install -y libcairo2-dev librsvg2-dev libfontconfig-dev
 
 # build module and install
 echo && echo "-- building module --"

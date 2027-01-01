@@ -3,8 +3,8 @@ cmake_minimum_required(VERSION 3.5...3.31)
 project(qore-cairo-module)
 
 set(VERSION_MAJOR 1)
-set(VERSION_MINOR 0)
-set(VERSION_PATCH 1)
+set(VERSION_MINOR 1)
+set(VERSION_PATCH 0)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
 
@@ -38,6 +38,8 @@ set(RSVG_FOUND OFF)
 
 if (ENABLE_RSVG)
     pkg_check_modules(RSVG librsvg-2.0)
+    # for the program that uses SVG documents under a sandbox; librsvg itself needs it
+    pkg_check_modules(FONTCONFIG fontconfig)
     if (RSVG_FOUND)
         message(STATUS "librsvg found: SVG input/rendering enabled")
     else()
@@ -83,6 +85,7 @@ set(CPP_SRC
     src/CairoDrawing.cpp
     src/CairoPattern.cpp
     src/CairoSvgReader.cpp
+    src/CairoSvgChild.cpp
 )
 
 qore_wrap_qpp_value(QPP_SOURCES METALIST QPP_META_SRC ${QPP_SRC})
@@ -137,6 +140,21 @@ if (RSVG_FOUND)
     target_compile_definitions(${module_name} PRIVATE HAVE_RSVG=1)
 endif()
 
+target_compile_definitions(${module_name} PRIVATE QORE_CAIRO_VERSION="${PROJECT_VERSION}")
+
+# SVG documents that are used under a sandbox are read and drawn by a program of its own with limits; the module finds it
+# beside itself, in the build directory as well as where it is installed
+if (RSVG_FOUND AND FONTCONFIG_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(qore-cairo-svg src/qore-cairo-svg.cpp src/CairoSvgFences.cpp src/CairoSvgMemory.cpp)
+    target_include_directories(qore-cairo-svg PRIVATE ${LIBCAIRO_INCLUDE_DIRS} ${RSVG_INCLUDE_DIRS}
+        ${FONTCONFIG_INCLUDE_DIRS})
+    target_compile_definitions(qore-cairo-svg PRIVATE QORE_CAIRO_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(qore-cairo-svg ${LIBCAIRO_LINK} ${RSVG_LINK_LIBRARIES} ${FONTCONFIG_LINK_LIBRARIES}
+        ${CMAKE_DL_LIBS})
+    target_compile_definitions(${module_name} PRIVATE HAVE_CAIRO_SVG_PROGRAM=1)
+    add_dependencies(${module_name} qore-cairo-svg)
+endif()
+
 if (CAIRO_PDF_ENABLED)
     target_compile_definitions(${module_name} PRIVATE HAVE_CAIRO_PDF=1)
 endif()
@@ -153,6 +171,9 @@ set(QORE_DOXYGEN_IMAGES
     "${CMAKE_SOURCE_DIR}/qlib/CairoDataProvider/cairo-logo.svg"
 )
 qore_external_binary_module(${module_name} ${PROJECT_VERSION})
+if (TARGET qore-cairo-svg)
+    install(TARGETS qore-cairo-svg RUNTIME DESTINATION ${QORE_MODULES_DIR})
+endif()
 
 qore_dist(${PROJECT_VERSION})
 
